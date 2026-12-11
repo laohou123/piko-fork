@@ -49,9 +49,20 @@ class MetaTubeClient(
     /**
      * 按番号搜影片。[provider] 为空时服务端在全部数据源里找。
      * 哪里都没有时服务端回 404「info not found」而不是空表（实测），这里按查不到处理，不算出错。
+     *
+     * [timeoutMillis] 只对这一条请求生效：不带 provider 的全量搜索会把几十个源串行跑一遍，
+     * 实测 20 秒以上，而单源只要 0.3–5 秒，两种搜索用同一个超时必然有一种不合适。
      */
-    suspend fun search(query: String, provider: String? = null): Result<List<MetaTubeMovie>> =
-        call("/v1/movies/search", { parameter("q", query); provider?.let { parameter("provider", it) } }) { body ->
+    suspend fun search(
+        query: String,
+        provider: String? = null,
+        timeoutMillis: Long = this.timeoutMillis,
+    ): Result<List<MetaTubeMovie>> =
+        call(
+            "/v1/movies/search",
+            { parameter("q", query); provider?.let { parameter("provider", it) } },
+            timeoutMillis,
+        ) { body ->
             json.decodeFromString(MovieListResponse.serializer(), body).data
         }.recoverCatching { error ->
             if (error is MetaTubeException && error.status == HttpStatusCode.NotFound) emptyList() else throw error
@@ -66,6 +77,7 @@ class MetaTubeClient(
     private suspend fun <T> call(
         path: String,
         params: io.ktor.client.request.HttpRequestBuilder.() -> Unit = {},
+        timeoutMillis: Long = this.timeoutMillis,
         parse: (String) -> T,
     ): Result<T> = runSuspendCatching {
         // 超时要当失败返回，不能用 withTimeout：它抛的是 CancellationException，会被当成调用方自己被取消而一路抛上去
