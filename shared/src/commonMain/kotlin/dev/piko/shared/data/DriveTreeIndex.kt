@@ -1,6 +1,7 @@
 package dev.piko.shared.data
 
 import dev.piko.shared.log.PikoLog
+import dev.piko.shared.util.PikoThreadLocal
 import dev.piko.shared.util.PikoLock
 import dev.piko.shared.util.withPikoLock
 import dev.piko.data.repository.NaturalOrder
@@ -17,6 +18,7 @@ import io.github.nihildigit.pikpak.FileStat
 import io.github.nihildigit.pikpak.FileTag
 import io.github.nihildigit.pikpak.SearchHit
 import io.github.nihildigit.pikpak.TaskPhase
+import io.github.nihildigit.pikpak.shareIdFromUrl
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +27,18 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 private const val TREE_INDEX_TAG = "DriveTreeIndex"
+
+/** 本地目录树搜索命中项：[path] 为不含根节点的完整路径段（从顶级子目录到该目录自身）。 */
+data class FolderSearchHit(
+    val folder: FileStat,
+    val path: List<PikoPathBreadcrumb>,
+)
+
+/** 本地目录搜索快照：[isSyncing] 为 true 表示本地全盘目录树尚在补建，命中项会随同步自动更新。 */
+data class FolderSearchSnapshot(
+    val hits: List<FolderSearchHit> = emptyList(),
+    val isSyncing: Boolean = false,
+)
 
 /**
  * 当前账号的本地全盘树索引（文件夹骨架、真实文件与已解析的归档虚拟条目）。
@@ -43,9 +57,10 @@ internal class DriveTreeIndex(
     private val ownerAccount: String = "",
 ) {
     private val disk = database?.let { SqliteTreeStore(it, ownerAccount, locallyCachedManifestIds) }
+    @kotlin.concurrent.Volatile
     private var closed = false
     val isPersistent: Boolean get() = disk != null
-    val isClosed: Boolean get() = withPikoLock(lock) { closed }
+    val isClosed: Boolean get() = if (disk != null) closed else withPikoLock(lock) { closed }
 
     fun close() = withPikoLock(lock) { closed = true; disk?.close() }
 
@@ -143,7 +158,7 @@ internal class DriveTreeIndex(
         if (closed) emptySet() else disk?.commitCandidate(generation, usageBytes, syncedAtMillis, syncCursor).orEmpty().also { publishDisk() }
     }
 
-    val syncCursor: String? get() = withPikoLock(lock) { disk?.syncCursor }
+    val syncCursor: String? get() = disk?.let { if (closed) null else it.syncCursor }
     fun beginDelta() = withPikoLock(lock) { check(!closed); requireNotNull(disk).beginDelta() }
     fun appendDelta(files: List<FileStat>) = withPikoLock(lock) { check(!closed); requireNotNull(disk).appendDelta(files) }
     fun abortDelta() = withPikoLock(lock) { if (!closed) disk?.abortDelta() }
@@ -164,6 +179,7 @@ internal class DriveTreeIndex(
         val lastUsageBytes: Long? = null,
         val complete: Boolean = false,
         val revision: Long = 0L,
+        val storageSequence: Long = 0L,
         val contentMetadata: Map<ContentKey, ContentMetadata> = emptyMap(),
         val entryMetadata: Map<String, EntryMetadata> = emptyMap(),
         /** SQLite mode publishes only immutable folder projections, including their captured aggregates. */
@@ -245,10 +261,11 @@ internal class DriveTreeIndex(
         patchedAtSeq.keys.removeAll { patchedAtSeq.getValue(it).first <= cutoff }
     }
 
+    @kotlin.concurrent.Volatile
     var lastFullSyncAtMillis: Long = disk?.syncedAt ?: 0L
         private set
 
-    val currentMutationSeq: Long get() = withPikoLock(lock) { disk?.mutationSequence ?: mutationSeq }
+    val currentMutationSeq: Long get() = disk?.mutationSequence ?: withPikoLock(lock) { mutationSeq }
 
     enum class FolderCoverage { UNKNOWN, PARTIAL, COMPLETE, DIRTY }
 
@@ -268,18 +285,22 @@ internal class DriveTreeIndex(
         }
     }
 
-    fun contentMetadata(key: ContentKey): ContentMetadata? = withPikoLock(lock) {
-        val normalized = ContentKey.of(key.gcid, key.sizeBytes) ?: return@withPikoLock null
-        disk?.content(normalized) ?: state.value.contentMetadata[normalized]
+    fun contentMetadata(key: ContentKey): ContentMetadata? {
+        val normalized = ContentKey.of(key.gcid, key.sizeBytes) ?: return null
+        disk?.let { return if (closed) null else it.content(normalized) }
+        return withPikoLock(lock) { state.value.contentMetadata[normalized] }
     }
 
-    fun contentMetadataBatch(keys: Collection<ContentKey>): Map<ContentKey, ContentMetadata> = withPikoLock(lock) {
-        if (closed || keys.isEmpty()) return@withPikoLock emptyMap()
+    fun contentMetadataBatch(keys: Collection<ContentKey>): Map<ContentKey, ContentMetadata> {
+        if (closed || keys.isEmpty()) return emptyMap()
         val normalized = keys.mapNotNullTo(HashSet(keys.size)) { ContentKey.of(it.gcid, it.sizeBytes) }
-        if (normalized.isEmpty()) return@withPikoLock emptyMap()
-        disk?.contentBatch(normalized) ?: buildMap(normalized.size) {
-            val map = state.value.contentMetadata
-            for (key in normalized) map[key]?.let { put(key, it) }
+        if (normalized.isEmpty()) return emptyMap()
+        disk?.let { return if (closed) emptyMap() else it.contentBatch(normalized) }
+        return withPikoLock(lock) {
+            buildMap(normalized.size) {
+                val map = state.value.contentMetadata
+                for (key in normalized) map[key]?.let { put(key, it) }
+            }
         }
     }
 
@@ -352,18 +373,53 @@ internal class DriveTreeIndex(
         }
     }
 
-    fun originalCreatedAtMillis(id: String): Long? = withPikoLock(lock) {
-        if (closed || id.isBlank()) return@withPikoLock null
-        disk?.originalCreated(id) ?: state.value.entryMetadata[id]?.originalCreatedAtMillis
+    fun observeTranscodeSizesBatch(items: Collection<SqliteTreeStore.TranscodeSizeObservation>) {
+        if (items.isEmpty()) return
+        withPikoLock(lock) {
+            if (closed) return
+            disk?.let {
+                it.observeTranscodeSizesBatch(items)
+                publishDisk()
+                return
+            }
+        }
+        update { current ->
+            var updatedMap: MutableMap<ContentKey, ContentMetadata>? = null
+            for (item in items) {
+                if (item.mediaId.isBlank()) continue
+                val normalized = ContentKey.of(item.key.gcid, item.key.sizeBytes) ?: continue
+                val baseMap = updatedMap ?: current.contentMetadata
+                val prev = baseMap[normalized] ?: continue
+                val next = prev.withTranscodeProbe(item.mediaId, item.streamSizeBytes, item.unreadable)
+                if (next != prev) {
+                    val mutable = updatedMap ?: current.contentMetadata.toMutableMap().also { updatedMap = it }
+                    mutable[normalized] = next
+                }
+            }
+            val finalMap = updatedMap
+            if (finalMap != null) current.copy(contentMetadata = finalMap) else current
+        }
     }
 
-    fun originalCreatedAtMillisBatch(ids: Collection<String>): Map<String, Long> = withPikoLock(lock) {
-        if (closed || ids.isEmpty()) return@withPikoLock emptyMap()
+    fun originalCreatedAtMillis(id: String): Long? {
+        if (closed || id.isBlank()) return null
+        disk?.let { return if (closed) null else it.originalCreated(id) }
+        return withPikoLock(lock) {
+            if (closed) null else state.value.entryMetadata[id]?.originalCreatedAtMillis
+        }
+    }
+
+    fun originalCreatedAtMillisBatch(ids: Collection<String>): Map<String, Long> {
+        if (closed || ids.isEmpty()) return emptyMap()
         val valid = ids.filterTo(HashSet(ids.size)) { it.isNotBlank() }
-        if (valid.isEmpty()) return@withPikoLock emptyMap()
-        disk?.originalCreatedBatch(valid) ?: buildMap(valid.size) {
-            val map = state.value.entryMetadata
-            for (id in valid) map[id]?.originalCreatedAtMillis?.let { put(id, it) }
+        if (valid.isEmpty()) return emptyMap()
+        disk?.let { return if (closed) emptyMap() else it.originalCreatedBatch(valid) }
+        return withPikoLock(lock) {
+            if (closed) return@withPikoLock emptyMap()
+            buildMap(valid.size) {
+                val map = state.value.entryMetadata
+                for (id in valid) map[id]?.originalCreatedAtMillis?.let { put(id, it) }
+            }
         }
     }
 
@@ -385,16 +441,38 @@ internal class DriveTreeIndex(
         if (files.isEmpty() || files.all { it.isFolder } || order == PikoFileSortOrder.NAME_ASC || order == PikoFileSortOrder.NAME_DESC || order == PikoFileSortOrder.SIZE_ASC || order == PikoFileSortOrder.SIZE_DESC) {
             flow.value.sortProjection?.let { return it }
         }
-        return withPikoLock(lock) {
-            disk?.sortContext(state.value, files = files, order = order) ?: sortContextOf(state.value)
+        disk?.let { store ->
+            return if (closed) SortContext(state.value.revision, emptyMap(), emptyMap(), emptyMap(), emptyMap())
+            else withReadState { store.sortContext(it, files = files, order = order) }
         }
+        return withPikoLock(lock) { sortContextOf(state.value) }
     }
 
     /** 无锁快速读取内存已物化的目录聚合排序上下文，供主线程即时重排使用，绝不触发 SQLite 查询或等待写锁。 */
     fun fastSortContext(): SortContext = flow.value.sortProjection ?: sortContextOf(flow.value)
 
     /** A non-suspending scope for compound reads. Published State itself contains immutable folder projections. */
-    fun <T> withReadState(block: (State) -> T): T = withPikoLock(lock) { block(state.value) }
+    private val readState = PikoThreadLocal<State>()
+
+    fun <T> withReadState(block: (State) -> T): T {
+        readState.get()?.let { return block(it) }
+        val store = disk ?: return withPikoLock(lock) { block(state.value) }
+        fun read(captured: State): SqliteTreeStore.SnapshotResult<T>? =
+            store.readAtSequence(captured.storageSequence) {
+                readState.set(captured)
+                try { block(captured) } finally { readState.set(null) }
+            }
+        repeat(3) {
+            val captured = state.value
+            if (closed) return block(captured)
+            read(captured)?.let { return it.value }
+        }
+        // 写入已提交但内存投影尚未发布时，等待发布完成再获取一致快照。
+        return withPikoLock(lock) {
+            if (closed) block(state.value)
+            else checkNotNull(read(state.value)) { "Tree projection does not match its database sequence" }.value
+        }
+    }
 
     fun sortContext(): SortContext = sortContextOf(flow.value)
 
@@ -409,7 +487,12 @@ internal class DriveTreeIndex(
     @OptIn(kotlinx.coroutines.FlowPreview::class)
     @Suppress("UNUSED_PARAMETER")
     fun observeSortContext(folderId: String): Flow<SortContext> = flow.debounce(50L).map { captured ->
-        withContext(Dispatchers.Default) { withPikoLock(lock) { disk?.sortContext(state.value, folderId) ?: sortContextOf(captured) } }
+        withContext(Dispatchers.Default) {
+            disk?.let { store ->
+                if (closed) SortContext(captured.revision, emptyMap(), emptyMap(), emptyMap(), emptyMap())
+                else withReadState { store.sortContext(it, folderId) }
+            } ?: withPikoLock(lock) { sortContextOf(captured) }
+        }
     }
 
     val isComplete: Boolean get() = flow.value.complete
@@ -448,15 +531,19 @@ internal class DriveTreeIndex(
         }
     }
 
-    fun file(id: String): FileStat? = withPikoLock(lock) {
-        disk?.file(id) ?: flow.value.let { s ->
-            val raw = s.entries[id] ?: return@let null
+    fun file(id: String): FileStat? {
+        disk?.let { return if (closed) null else it.file(id) }
+        return withPikoLock(lock) {
+            val s = flow.value
+            val raw = s.entries[id] ?: return@withPikoLock null
             raw.enrichWithContentMetadata(ContentKey.of(raw)?.let { s.contentMetadata[it] })
         }
     }
 
-    fun filesByIds(ids: Collection<String>): Map<String, FileStat> = withPikoLock(lock) {
-        disk?.filesByIds(ids) ?: state.value.let { s ->
+    fun filesByIds(ids: Collection<String>): Map<String, FileStat> {
+        disk?.let { return if (closed) emptyMap() else it.filesByIds(ids) }
+        return withPikoLock(lock) {
+            val s = state.value
             ids.mapNotNull { id ->
                 s.entries[id]?.let { raw ->
                     id to raw.enrichWithContentMetadata(ContentKey.of(raw)?.let { s.contentMetadata[it] })
@@ -465,8 +552,10 @@ internal class DriveTreeIndex(
         }
     }
 
-    fun parentIdsByIds(ids: Collection<String>): Map<String, String> = withPikoLock(lock) {
-        disk?.parentIdsByIds(ids) ?: state.value.let { s ->
+    fun parentIdsByIds(ids: Collection<String>): Map<String, String> {
+        disk?.let { return if (closed) emptyMap() else it.parentIdsByIds(ids) }
+        return withPikoLock(lock) {
+            val s = state.value
             val out = HashMap<String, String>(ids.size * 4 / 3 + 1)
             for (id in ids) {
                 s.entries[id]?.parentId?.let { out[id] = it }
@@ -475,16 +564,19 @@ internal class DriveTreeIndex(
         }
     }
 
-    fun vaultEntries(folderId: String): List<VaultEntry>? = withPikoLock(lock) {
-        if (disk != null) disk.vaultEntries(folderId) else state.value.vaultEntriesByFolder[folderId]
+    fun vaultEntries(folderId: String): List<VaultEntry>? {
+        disk?.let { return if (closed) null else it.vaultEntries(folderId) }
+        return withPikoLock(lock) { state.value.vaultEntriesByFolder[folderId] }
     }
 
-    fun vaultFolders(): Set<String> = withPikoLock(lock) {
-        disk?.vaultFolders() ?: state.value.vaultEntriesByFolder.keys
+    fun vaultFolders(): Set<String> {
+        disk?.let { return if (closed) emptySet() else it.vaultFolders() }
+        return withPikoLock(lock) { state.value.vaultEntriesByFolder.keys }
     }
 
-    fun hasPhysicalMissingFrom(ids: Set<String>): Boolean = withPikoLock(lock) {
-        disk?.hasPhysicalMissingFrom(ids) ?: state.value.entries.values.any { !VaultEntry.isVaulted(it.id) && it.id !in ids }
+    fun hasPhysicalMissingFrom(ids: Set<String>): Boolean {
+        disk?.let { return if (closed) false else it.hasPhysicalMissingFrom(ids) }
+        return withPikoLock(lock) { state.value.entries.values.any { !VaultEntry.isVaulted(it.id) && it.id !in ids } }
     }
 
     fun children(folderId: String): FolderChildren = children(folderId, realOnly = false)
@@ -492,39 +584,59 @@ internal class DriveTreeIndex(
     fun realChildren(folderId: String): FolderChildren = children(folderId, realOnly = true)
 
     internal fun directSpaceFiles(folderId: String, includeVaulted: Boolean): List<SqliteTreeStore.RawSpaceFile>? =
-        withPikoLock(lock) { disk?.directSpaceFiles(folderId, includeVaulted) }
+        disk?.let { if (closed) emptyList() else it.directSpaceFiles(folderId, includeVaulted) }
 
     internal fun topSpacePreviewFiles(folderId: String, includeVaulted: Boolean, limit: Int): List<dev.piko.shared.space.SpacePreviewBlock>? =
-        withPikoLock(lock) { disk?.topSpacePreviewFiles(folderId, includeVaulted, limit) }
+        disk?.let { if (closed) emptyList() else it.topSpacePreviewFiles(folderId, includeVaulted, limit) }
 
     internal fun topSpacePreviewFilesByParent(
         folderIds: Collection<String>,
         includeVaulted: Boolean,
         limitPerParent: Int,
     ): Map<String, List<dev.piko.shared.space.SpacePreviewBlock>>? =
-        withPikoLock(lock) { disk?.topSpacePreviewFilesByParent(folderIds, includeVaulted, limitPerParent) }
+        disk?.let { if (closed) emptyMap() else it.topSpacePreviewFilesByParent(folderIds, includeVaulted, limitPerParent) }
 
-    internal fun totalPhysicalBytes(): Long? = withPikoLock(lock) {
-        if (disk != null) disk.totalPhysicalBytes()
-        else state.value.entries.values.sumOf { if (it.isFolder || VaultEntry.isVaulted(it.id)) 0L else it.sizeBytes.coerceAtLeast(0L) }
+    internal fun totalPhysicalBytes(): Long? {
+        disk?.let { return if (closed) 0L else it.totalPhysicalBytes() }
+        return withPikoLock(lock) {
+            state.value.entries.values.sumOf { if (it.isFolder || VaultEntry.isVaulted(it.id)) 0L else it.sizeBytes.coerceAtLeast(0L) }
+        }
     }
 
-    internal fun findFilesByByteSizes(sizes: Collection<Long>): List<CachedFileLookupRow> = withPikoLock(lock) {
-        if (sizes.isEmpty()) return@withPikoLock emptyList()
-        disk?.let { return@withPikoLock it.findFilesByByteSizes(sizes) }
-        val targetSet = sizes.asSequence().filter { it > 0L }.toHashSet()
-        if (targetSet.isEmpty()) return@withPikoLock emptyList()
-        state.value.entries.values.mapNotNull { file ->
-            if (!file.isFolder && file.hash.isNotBlank() && file.sizeBytes in targetSet) {
-                CachedFileLookupRow(id = file.id, name = file.name, gcid = file.hash, sizeBytes = file.sizeBytes)
-            } else {
-                null
+    internal fun findFilesByByteSizes(sizes: Collection<Long>): List<CachedFileLookupRow> {
+        if (sizes.isEmpty()) return emptyList()
+        disk?.let { return if (closed) emptyList() else it.findFilesByByteSizes(sizes) }
+        return withPikoLock(lock) {
+            val targetSet = sizes.asSequence().filter { it > 0L }.toHashSet()
+            if (targetSet.isEmpty()) return@withPikoLock emptyList()
+            state.value.entries.values.mapNotNull { file ->
+                if (!file.isFolder && file.hash.isNotBlank() && file.sizeBytes in targetSet) {
+                    CachedFileLookupRow(id = file.id, name = file.name, gcid = file.hash, sizeBytes = file.sizeBytes)
+                } else {
+                    null
+                }
             }
         }
     }
 
+    internal fun findFirstByShareId(shareId: String): String? {
+        if (shareId.isBlank()) return null
+        disk?.let { return if (closed) null else it.findFirstByShareId(shareId) }
+        return withPikoLock(lock) {
+            var fileMatch: String? = null
+            for (file in state.value.entries.values) {
+                val matched = file.params["original_share_id"] == shareId ||
+                    shareIdFromUrl(file.sourceUrl.orEmpty()) == shareId
+                if (!matched) continue
+                if (file.isFolder) return@withPikoLock file.id
+                if (fileMatch == null) fileMatch = file.id
+            }
+            fileMatch
+        }
+    }
+
     private fun children(folderId: String, realOnly: Boolean): FolderChildren {
-        withPikoLock(lock) { disk?.let { return it.children(folderId, realOnly) } }
+        disk?.let { return if (closed) FolderChildren(emptyList(), FolderCoverage.UNKNOWN) else it.children(folderId, realOnly) }
         val current = flow.value
         val ids = current.childrenByParent[folderId].orEmpty()
         val coverage = when {
@@ -715,8 +827,8 @@ internal class DriveTreeIndex(
         update { it.copy(complete = true) }
     }
 
-    /** 返回当前本地树中已知属于 [rootFolderId] 子树的全部文件夹 ID（含自身）。 */
-    fun descendantFolders(rootFolderId: String): Set<String> = withPikoLock(lock) { disk?.descendants(rootFolderId) ?: collectDescendantFolders(flow.value, setOf(rootFolderId)) }
+    /** 返回当前本地树中已知属于 [rootFolderId] 子树的全部文件夹 ID（含自身），直接走内存文件夹骨架避免 SQLite 全表递归扫描。 */
+    fun descendantFolders(rootFolderId: String): Set<String> = collectDescendantFolders(flow.value, setOf(rootFolderId))
 
     fun applyChange(change: DriveChange) {
         withPikoLock(lock) { if (closed) return; disk?.let { it.change(change); publishDisk(); return } }
@@ -1251,7 +1363,7 @@ internal class DriveTreeIndex(
      * 若 [rootId] 子树在本地树中已完整且无脏目录，直接内存 $O(K)$ 汇总真实文件数与总字节数；否则返回 null 交由网络遍历兜底。
      */
     fun folderUsage(rootId: String): FolderUsage? {
-        withPikoLock(lock) { disk?.let { return it.folderUsage(rootId, state.value) } }
+        disk?.let { return if (closed) null else withReadState { captured -> it.folderUsage(rootId, captured) } }
         val current = flow.value
         if (!current.complete && rootId !in current.listedFolders) return null
         if (rootId in current.dirtyFolders) return null
@@ -1292,24 +1404,24 @@ internal class DriveTreeIndex(
         skipIds: MutableSet<String>? = null,
     ): List<SearchHit> {
         val preparedQuery = prepareCjkQuery(query)
-        withPikoLock(lock) {
+        disk?.let { store ->
             if (closed) return emptyList()
-            disk?.let { store ->
-                val hits = ArrayList<Pair<Int, SearchHit>>()
-                val entries = state.value.entries
+            return withReadState { before ->
+                val entries = before.entries
                 val nodes = folderIndex.flow.value.nodes
-                store.searchCandidates(preparedQuery, extraFolderTitle) { score, file ->
+                val hits = ArrayList<Pair<Int, SearchHit>>()
+                store.searchCandidates(preparedQuery, extraFolderTitle, entries) { score, file ->
                     if (!isPikoInternalFolder(file, file.parentId) && !VaultStore.looksLikeManifest(file) && !VaultStore.isRecoveryFile(file)) {
                         resolveBreadcrumb(file, parentId, entries, nodes)?.let { hits += score to SearchHit(transformFile(file), it) }
                     }
                 }
                 hits.sortWith { a, b ->
-                    val byScore = b.first.compareTo(a.first)
-                    if (byScore != 0) byScore else if (a.second.file.isFolder != b.second.file.isFolder) {
-                        if (a.second.file.isFolder) -1 else 1
-                    } else NaturalOrder.compare(a.second.file.name, b.second.file.name)
-                }
-                return hits.map { it.second }
+                        val byScore = b.first.compareTo(a.first)
+                        if (byScore != 0) byScore else if (a.second.file.isFolder != b.second.file.isFolder) {
+                            if (a.second.file.isFolder) -1 else 1
+                        } else NaturalOrder.compare(a.second.file.name, b.second.file.name)
+                    }
+                hits.map { it.second }
             }
         }
         val currentEntries = flow.value.entries
@@ -1457,6 +1569,110 @@ internal class DriveTreeIndex(
             if (parentId.isEmpty() && names.lastOrNull()?.let(::isPikoInternalFolderName) == true) return null
             names.reverse()
             return names
+        }
+
+        /**
+         * 将目标文件夹还原为不含根节点的完整 [PikoPathBreadcrumb] 路径栈。
+         * 路径中任一环节缺失、成环、已标记删除或穿过 `.piko` 内部目录时返回 null。
+         */
+        internal fun resolveFolderPath(
+            folder: FileStat,
+            entries: Map<String, FileStat>,
+            indexNodes: Map<String, FolderIndex.Node>,
+            gone: Set<String> = emptySet(),
+        ): List<PikoPathBreadcrumb>? {
+            if (folder.id.isEmpty() || folder.id in gone || !folder.isFolder || folder.trashed) return null
+            if (VaultEntry.isVaulted(folder.id) || LocalLocation.isLocal(folder.id)) return null
+            if (isPikoInternalFolder(folder, folder.parentId)) return null
+            val chain = ArrayList<PikoPathBreadcrumb>(4)
+            val seen = HashSet<String>(8)
+            seen.add(folder.id)
+            chain.add(PikoPathBreadcrumb(folder.id, folder.name))
+            var ancestor = folder.parentId
+            while (ancestor.isNotEmpty()) {
+                if (ancestor in gone || !seen.add(ancestor)) return null
+                val folderStat = entries[ancestor]?.takeIf { it.isFolder && !it.trashed }
+                val indexNode = indexNodes[ancestor]?.takeUnless { it.provisional }
+                val folderName = folderStat?.name ?: indexNode?.name ?: return null
+                val folderParent = folderStat?.parentId ?: indexNode?.parentId ?: return null
+                if (folderParent.isEmpty() && isPikoInternalFolderName(folderName)) return null
+                chain.add(PikoPathBreadcrumb(ancestor, folderName))
+                ancestor = folderParent
+            }
+            chain.reverse()
+            return chain
+        }
+
+        /**
+         * 仅在内存中的文件夹骨架与 [FolderIndex] 节点中执行 CJK 模糊检索，不扫描 SQLite 普通文件表。
+         * 优先匹配目录名与解析后的作品标题，其次支持以完整路径（如 `影视/2026`）兜底匹配。
+         */
+        internal fun searchLocalFolders(
+            query: String,
+            entries: Map<String, FileStat>,
+            indexNodes: Map<String, FolderIndex.Node>,
+            gone: Set<String> = emptySet(),
+            limit: Int = 80,
+            extraFolderTitle: (FileStat) -> String? = { null },
+            transformFile: (FileStat) -> FileStat = { it },
+        ): List<FolderSearchHit> {
+            val cleanQuery = query.trim()
+            if (cleanQuery.isEmpty() || limit <= 0) return emptyList()
+            val preparedQuery = prepareCjkQuery(cleanQuery)
+            val candidates = LinkedHashMap<String, FileStat>()
+            for (entry in entries.values) {
+                if (!entry.isFolder || entry.trashed || entry.id.isEmpty() || entry.id in gone) continue
+                if (VaultEntry.isVaulted(entry.id) || LocalLocation.isLocal(entry.id)) continue
+                if (isPikoInternalFolder(entry, entry.parentId)) continue
+                candidates[entry.id] = entry
+            }
+            for ((id, node) in indexNodes) {
+                if (id.isEmpty() || id in gone || id in candidates || node.provisional) continue
+                val parentId = node.parentId ?: continue
+                if (LocalLocation.isLocal(id) || VaultEntry.isVaulted(id)) continue
+                if (isExtractableArchive(node.name)) continue
+                if (parentId.isEmpty() && isPikoInternalFolderName(node.name)) continue
+                candidates[id] = FileStat(kind = FileKind.FOLDER, id = id, parentId = parentId, name = node.name)
+            }
+            if (candidates.isEmpty()) return emptyList()
+
+            // 分层权重：直接命中目录名 > 命中解析作品标题 > 命中完整路径，确保精准名称排在前面
+            data class ScoredFolder(val tier: Int, val score: Int, val hit: FolderSearchHit)
+            val scored = ArrayList<ScoredFolder>()
+            for (folder in candidates.values) {
+                val path = resolveFolderPath(folder, candidates, indexNodes, gone) ?: continue
+                val nameScore = preparedQuery.score(folder.name)
+                if (nameScore != null) {
+                    scored.add(ScoredFolder(tier = 3, score = nameScore, hit = FolderSearchHit(folder, path)))
+                    continue
+                }
+                val titleScore = extraFolderTitle(folder)?.let(preparedQuery::score)
+                if (titleScore != null) {
+                    scored.add(ScoredFolder(tier = 2, score = titleScore, hit = FolderSearchHit(folder, path)))
+                    continue
+                }
+                if (path.size > 1) {
+                    val fullPath = path.joinToString("/") { it.name }
+                    val pathScore = preparedQuery.score(fullPath)
+                    if (pathScore != null) {
+                        scored.add(ScoredFolder(tier = 1, score = pathScore, hit = FolderSearchHit(folder, path)))
+                    }
+                }
+            }
+            scored.sortWith { a, b ->
+                val byTier = b.tier.compareTo(a.tier)
+                if (byTier != 0) return@sortWith byTier
+                val byScore = b.score.compareTo(a.score)
+                if (byScore != 0) return@sortWith byScore
+                val byDepth = a.hit.path.size.compareTo(b.hit.path.size)
+                if (byDepth != 0) return@sortWith byDepth
+                NaturalOrder.compare(a.hit.folder.name, b.hit.folder.name)
+            }
+            val resultCount = minOf(scored.size, limit)
+            return List(resultCount) { index ->
+                val hit = scored[index].hit
+                hit.copy(folder = transformFile(hit.folder))
+            }
         }
     }
 }

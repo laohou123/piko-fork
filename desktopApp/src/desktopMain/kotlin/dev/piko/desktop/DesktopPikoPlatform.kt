@@ -138,6 +138,9 @@ class DesktopPikoPlatform(
     override val compactTitleBar: PlatformToggle? =
         if (WinRTSupport.isWindows) StoredToggle(settings, "window.compactTitleBar", default = true) else null
 
+    override val replacePlayerWindow: PlatformToggle =
+        StoredToggle(settings, "player.replaceWindow", default = false)
+
     @Composable
     override fun dynamicColorScheme(dark: Boolean): ColorScheme =
         error("Dynamic color scheme is not supported on desktop")
@@ -331,12 +334,12 @@ class DesktopPikoPlatform(
 
     override val localFiles: LocalFileActions = object : LocalFileActions {
         override fun thumbnailModel(path: String): Any? {
-            val file = if (path.startsWith("file:", ignoreCase = true)) {
+            if (path.isBlank()) return null
+            return if (path.startsWith("file:", ignoreCase = true)) {
                 runCatching { File(java.net.URI(path)) }.getOrNull()
             } else {
                 File(path)
             }
-            return file?.takeIf { it.exists() }
         }
 
         override fun exists(path: String): Boolean = File(path).exists()
@@ -545,6 +548,79 @@ class DesktopPikoPlatform(
     @Composable
     override fun ListScrollbar(state: LazyGridState, modifier: Modifier) =
         dev.piko.desktop.ListScrollbar(state, modifier)
+
+    private val synthPermits = java.util.concurrent.Semaphore(4)
+
+    override fun playSynthTone(frequencyHz: Float, durationMs: Int) {
+        if (!synthPermits.tryAcquire()) return
+        Thread(
+            {
+                try {
+                    runCatching {
+                        val pcm = dev.piko.ui.audio.synthesizeShineOnTonePcm16Cached(frequencyHz, durationMs)
+                        val format = javax.sound.sampled.AudioFormat(44100f, 16, 1, true, false)
+                        javax.sound.sampled.AudioSystem.getSourceDataLine(format).use { line ->
+                            line.open(format)
+                            line.start()
+                            line.write(pcm, 0, pcm.size)
+                            line.drain()
+                            line.stop()
+                        }
+                    }
+                } finally {
+                    synthPermits.release()
+                }
+            },
+            "piko-shine-on-synth",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    override fun playSynthPcm16(pcm: ByteArray, sampleRate: Int): () -> Unit {
+        if (pcm.isEmpty()) return {}
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val lineRef = java.util.concurrent.atomic.AtomicReference<javax.sound.sampled.SourceDataLine?>(null)
+        Thread(
+            {
+                runCatching {
+                    if (cancelled.get()) return@runCatching
+                    val format = javax.sound.sampled.AudioFormat(sampleRate.toFloat(), 16, 1, true, false)
+                    javax.sound.sampled.AudioSystem.getSourceDataLine(format).use { line ->
+                        lineRef.set(line)
+                        if (cancelled.get()) return@use
+                        line.open(format, 8192)
+                        if (cancelled.get()) return@use
+                        line.start()
+                        var offset = 0
+                        val chunkSize = 4096
+                        while (offset < pcm.size && !cancelled.get()) {
+                            val len = minOf(chunkSize, pcm.size - offset)
+                            line.write(pcm, offset, len)
+                            offset += len
+                        }
+                        if (!cancelled.get()) line.drain() else line.flush()
+                        line.stop()
+                    }
+                }
+                lineRef.set(null)
+            },
+            "piko-shine-on-score",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+        return {
+            cancelled.set(true)
+            runCatching {
+                lineRef.get()?.let {
+                    it.stop()
+                    it.flush()
+                }
+            }
+        }
+    }
 
     private class MediampPreviewBackend(val inner: MediampPlaybackBackend, private val dispose: () -> Unit) : PreviewBackend, PlaybackBackend by inner {
         private var released = false

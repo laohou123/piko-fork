@@ -33,6 +33,7 @@ import dev.piko.shared.i18n.PikoLocale
 import dev.piko.shared.media.player.PlayerAspectRatio
 import dev.piko.shared.media.player.PlayerGestureConfig
 import dev.piko.shared.media.player.VerticalSwipeAction
+import dev.piko.shared.media.player.VideoZoom
 import dev.piko.ui.adaptive.FormFactor
 import dev.piko.ui.components.LocalPointerSource
 import dev.piko.ui.components.PointerSource
@@ -71,7 +72,7 @@ class PlayerGesturesTest {
         PikoLocale.apply(AppLanguage.ZH_CN)
     }
 
-    private class TestPikoPlatform(
+    internal class TestPikoPlatform(
         override val motionScale: PikoMotionScale = PikoMotionScale(),
     ) : PikoPlatform {
         override val appVersion: String = "test"
@@ -858,6 +859,74 @@ class PlayerGesturesTest {
     }
 
     @Test
+    fun lockedHoldSpeedPersistsAcrossEpisodeChangeAndSubOneXLockResumesFromLockedSpeed() {
+        val executor = Executors.newSingleThreadExecutor()
+        val dispatcher = executor.asCoroutineDispatcher()
+        try {
+            runBlocking(dispatcher) {
+                var mediaKey by mutableStateOf("ep-1")
+                var speed by mutableFloatStateOf(1.0f)
+                lateinit var controller: PlaybackSpeedController
+                val scene = ImageComposeScene(width = 640, height = 360, coroutineContext = dispatcher) {
+                    controller = rememberPlaybackSpeedController(
+                        mediaKey = mediaKey,
+                        playbackSpeed = speed,
+                        defaultHoldSpeed = 3.0f,
+                        onSpeedChange = { speed = it },
+                    )
+                }
+                try {
+                    scene.render(0L)
+
+                    // 1. 默认长按 3.0x，滑到 2.0x 锁定并松手
+                    controller.open(temporary = true)
+                    assertEquals(3.0f, speed)
+                    controller.adjustTo(2.0f)
+                    controller.lock()
+                    controller.finish()
+                    assertTrue(controller.lockedByHold)
+                    assertEquals(2.0f, speed)
+                    scene.render(16_000_000L)
+
+                    // 2. 切集后再次长按：必须从已锁定的 2.0x 起手，而非跳回默认 3.0x
+                    mediaKey = "ep-2"
+                    scene.render(32_000_000L)
+                    controller.open(temporary = true)
+                    assertEquals(200, controller.selection?.value)
+                    assertEquals(2.0f, speed)
+
+                    // 3. 未重锁直接松手：解除锁定回到基准 1.0x
+                    controller.finish()
+                    assertFalse(controller.lockedByHold)
+                    assertEquals(1.0f, speed)
+                    scene.render(48_000_000L)
+
+                    // 4. 锁到 0.5x 后再次长按：同样应从 0.5x 起手而非跳回 3.0x
+                    controller.open(temporary = true)
+                    assertEquals(3.0f, speed)
+                    controller.adjustTo(0.5f)
+                    controller.lock()
+                    controller.finish()
+                    assertTrue(controller.lockedByHold)
+                    assertEquals(0.5f, speed)
+                    scene.render(64_000_000L)
+
+                    controller.open(temporary = true)
+                    assertEquals(50, controller.selection?.value)
+                    assertEquals(0.5f, speed)
+                    controller.finish()
+                    assertFalse(controller.lockedByHold)
+                    assertEquals(1.0f, speed)
+                } finally {
+                    scene.close()
+                }
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
     fun gestureIndicatorsRenderCleanlyWithAndWithoutBackground() {
         val executor = Executors.newSingleThreadExecutor()
         val dispatcher = executor.asCoroutineDispatcher()
@@ -915,6 +984,83 @@ class PlayerGesturesTest {
             }
         } finally {
             executor.shutdownNow()
+        }
+    }
+
+    /**
+     * 双指放大后单指拖动改为平移画面：不再提交进退，也不调节亮度/音量。
+     */
+    @Test
+    fun zoomedSurfacePansWithOneFingerInsteadOfSeeking() = withSingleThreadScene { ctx, motionScale ->
+        var zoom by mutableStateOf(VideoZoom(scale = 2f))
+        var activeGesture by mutableStateOf<PlayerGesture?>(null)
+        val seeks = mutableListOf<Long>()
+        var eventTimeMs = 100L
+        var virtualNano = 1_000_000L
+        val scene = ImageComposeScene(width = 600, height = 360, coroutineContext = ctx) {
+            ProvideTestPlayerEnvironment(motionScale) {
+                PlayerGestureLayer(
+                    isLocked = false,
+                    durationMillis = 240_000L,
+                    positionProvider = { 60_000L },
+                    brightness = null,
+                    volume = null,
+                    speedController = null,
+                    speedSupported = false,
+                    gestureConfig = PlayerGestureConfig.Default,
+                    canPrevious = false,
+                    canNext = false,
+                    onGestureChange = { activeGesture = it },
+                    onVideoZoomChange = { zoom = it },
+                    onToggleControls = {},
+                    onSeekTo = { seeks += it },
+                    onDoubleTap = {},
+                    onPrevious = {},
+                    onNext = {},
+                    onSpeedStart = {},
+                    supportsVideoZoom = true,
+                    videoZoomProvider = { zoom },
+                    videoAspect = 16f / 9f,
+                    aspectRatio = PlayerAspectRatio.Fit,
+                )
+            }
+        }
+
+        suspend fun pumpFrames(count: Int = 3) {
+            repeat(count) {
+                virtualNano += 16_000_000L
+                scene.render(virtualNano).close()
+                delay(5)
+            }
+        }
+
+        fun touch(type: PointerEventType, x: Float, y: Float) {
+            eventTimeMs += 15L
+            scene.sendPointerEvent(type, Offset(x, y), timeMillis = eventTimeMs, type = PointerType.Touch)
+        }
+
+        try {
+            pumpFrames()
+            touch(PointerEventType.Press, 300f, 180f)
+            touch(PointerEventType.Move, 380f, 180f)
+            pumpFrames()
+
+            assertEquals(2f, zoom.scale, "平移不应改变缩放倍数")
+            assertEquals(80f / 600f, zoom.panX, 0.002f, "平移量应等于手指位移，不能反复累加")
+            // 平移不发 HUD 手势，避免倍率读数一直挂在画面上
+            assertNull(activeGesture)
+
+            // 再移动一段：仍按起点到当前点的总位移计算，而不是把上一帧的平移再加一遍
+            touch(PointerEventType.Move, 420f, 180f)
+            pumpFrames()
+            assertEquals(120f / 600f, zoom.panX, 0.002f, "连续移动不得叠加上一帧的平移")
+
+            touch(PointerEventType.Release, 380f, 180f)
+            pumpFrames()
+            assertNull(activeGesture)
+            assertTrue(seeks.isEmpty(), "放大后的单指拖动不得提交进退")
+        } finally {
+            scene.close()
         }
     }
 

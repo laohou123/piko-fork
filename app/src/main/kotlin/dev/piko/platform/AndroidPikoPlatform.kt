@@ -407,6 +407,126 @@ class AndroidPikoPlatform(
         }
     }
 
+    private val synthPermits = java.util.concurrent.Semaphore(4)
+
+    override fun playSynthTone(frequencyHz: Float, durationMs: Int) {
+        if (!synthPermits.tryAcquire()) return
+        Thread(
+            {
+                var track: android.media.AudioTrack? = null
+                try {
+                    runCatching {
+                        val sampleRate = 44100
+                        val clampedMs = durationMs.coerceIn(200, 4000)
+                        val pcm = dev.piko.ui.audio.synthesizeShineOnTonePcm16Cached(frequencyHz, clampedMs, sampleRate)
+                        val audioTrack = android.media.AudioTrack.Builder()
+                            .setAudioAttributes(
+                                android.media.AudioAttributes.Builder()
+                                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                                    .build(),
+                            )
+                            .setAudioFormat(
+                                android.media.AudioFormat.Builder()
+                                    .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                                    .setSampleRate(sampleRate)
+                                    .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                                    .build(),
+                            )
+                            .setTransferMode(android.media.AudioTrack.MODE_STATIC)
+                            .setBufferSizeInBytes(pcm.size)
+                            .build()
+                        track = audioTrack
+                        audioTrack.write(pcm, 0, pcm.size)
+                        audioTrack.play()
+                        Thread.sleep(clampedMs.toLong() + 120L)
+                        audioTrack.stop()
+                    }
+                } finally {
+                    runCatching { track?.release() }
+                    synthPermits.release()
+                }
+            },
+            "piko-shine-on-synth",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    override fun playSynthPcm16(pcm: ByteArray, sampleRate: Int): () -> Unit {
+        if (pcm.isEmpty()) return {}
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val trackRef = java.util.concurrent.atomic.AtomicReference<android.media.AudioTrack?>(null)
+        Thread(
+            {
+                var track: android.media.AudioTrack? = null
+                try {
+                    runCatching {
+                        if (cancelled.get()) return@runCatching
+                        val minBuf = android.media.AudioTrack.getMinBufferSize(
+                            sampleRate,
+                            android.media.AudioFormat.CHANNEL_OUT_MONO,
+                            android.media.AudioFormat.ENCODING_PCM_16BIT,
+                        ).coerceAtLeast(8192)
+                        val audioTrack = android.media.AudioTrack.Builder()
+                            .setAudioAttributes(
+                                android.media.AudioAttributes.Builder()
+                                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                                    .build(),
+                            )
+                            .setAudioFormat(
+                                android.media.AudioFormat.Builder()
+                                    .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                                    .setSampleRate(sampleRate)
+                                    .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                                    .build(),
+                            )
+                            .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+                            .setBufferSizeInBytes(minBuf)
+                            .build()
+                        track = audioTrack
+                        trackRef.set(audioTrack)
+                        if (cancelled.get()) return@runCatching
+                        audioTrack.play()
+                        var offset = 0
+                        val chunkSize = 4096
+                        while (offset < pcm.size && !cancelled.get()) {
+                            val len = minOf(chunkSize, pcm.size - offset)
+                            val written = audioTrack.write(pcm, offset, len)
+                            if (written <= 0) break
+                            offset += written
+                        }
+                        if (!cancelled.get()) {
+                            Thread.sleep(150L)
+                            audioTrack.stop()
+                        } else {
+                            audioTrack.pause()
+                            audioTrack.flush()
+                        }
+                    }
+                } finally {
+                    trackRef.set(null)
+                    runCatching { track?.release() }
+                }
+            },
+            "piko-shine-on-score",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+        return {
+            cancelled.set(true)
+            runCatching {
+                trackRef.get()?.let {
+                    it.pause()
+                    it.flush()
+                }
+            }
+        }
+    }
+
     @Composable
     override fun HideSystemBars() {
         val window = LocalContext.current.findActivity()?.window ?: return

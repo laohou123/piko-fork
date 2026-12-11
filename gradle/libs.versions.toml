@@ -18,13 +18,13 @@ serialization = "1.11.0"
 coil = "3.6.3"
 zoomimage = "1.7.0"
 jetbrainsMarkdown = "0.7.18"
-sqliteJdbc = "3.54.1.0"
+androidxSqlite = "2.7.1"
 kotlinxCoroutines = "1.11.0"
 kotlinxDatetime = "0.7.1"
 # 与 pikpak-kotlin 0.9.0 所依赖的版本一致。SDK 的 downloadTo 以 kotlinx.io.files.Path 为参数，
 # 却只把 kotlinx-io 声明为 runtime 依赖，调用方编译时要自己引入
 kotlinxIo = "0.9.0"
-pikpakSdk = "3.0.0"
+pikpakSdk = "3.2.0"
 windowsTouch = "0.1.0"
 # 桌面端与 Android 统一在 CMP 1.13.0-rc01（Skiko 0.156.1）与 material3 1.5.0-rc01：
 # 桌面视频表面由 Piko 自己的 PikoMpvVideoSurface 经 Skiko 0.156.1 的 FrameDriver / Direct3DRenderer /
@@ -123,7 +123,7 @@ coil-network-okhttp = { module = "io.coil-kt.coil3:coil-network-okhttp", version
 coil-network-ktor3 = { module = "io.coil-kt.coil3:coil-network-ktor3", version.ref = "coil" }
 zoomimage-compose-coil3 = { module = "io.github.panpf.zoomimage:zoomimage-compose-coil3", version.ref = "zoomimage" }
 jetbrains-markdown = { module = "org.jetbrains:markdown", version.ref = "jetbrainsMarkdown" }
-sqlite-jdbc = { module = "org.xerial:sqlite-jdbc", version.ref = "sqliteJdbc" }
+androidx-sqlite-bundled = { module = "androidx.sqlite:sqlite-bundled", version.ref = "androidxSqlite" }
 
 junit = { module = "junit:junit", version.ref = "junit" }
 androidx-test-runner = { module = "androidx.test:runner", version.ref = "androidxTestRunner" }

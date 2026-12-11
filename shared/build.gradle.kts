@@ -16,7 +16,11 @@ sqldelight {
 val enableAndroid: Boolean = providers.gradleProperty("piko.enableAndroid").map { it.toBoolean() }.orNull
     ?: providers.gradleProperty("piko.desktopOnly").map { !it.toBoolean() }.orNull
     ?: (
-        providers.environmentVariable("CI").orNull.equals("true", ignoreCase = true) ||
+        (
+            providers.environmentVariable("CI").orNull.equals("true", ignoreCase = true) &&
+                (!providers.environmentVariable("ANDROID_HOME").orNull.isNullOrBlank() ||
+                    !providers.environmentVariable("ANDROID_SDK_ROOT").orNull.isNullOrBlank())
+        ) ||
             providers.gradleProperty("android.injected.invoked.from.ide").orNull.equals("true", ignoreCase = true) ||
             gradle.startParameter.taskNames.any {
                 it.startsWith(":app:") || it == ":app" ||
@@ -33,6 +37,8 @@ val enableIosTargets = providers.gradleProperty("piko.enableIos")
     .map { it.toBoolean() }
     .orElse(providers.systemProperty("os.name").map { it.startsWith("Mac", ignoreCase = true) })
     .get()
+val isWindowsArm64 = providers.systemProperty("os.name").map { it.startsWith("Windows", ignoreCase = true) }.get() &&
+    providers.systemProperty("os.arch").map { it.equals("aarch64", ignoreCase = true) || it.equals("arm64", ignoreCase = true) }.get()
 
 kotlin {
     if (enableAndroid) {
@@ -53,9 +59,6 @@ kotlin {
         listOf(iosArm64(), iosSimulatorArm64()).forEach { target ->
             target.binaries.configureEach {
                 freeCompilerArgs += "-Xoverride-konan-properties=minVersion.ios=15.0"
-            }
-            target.compilations.getByName("main").cinterops.create("pikoSqlite") {
-                definitionFile.set(project.file("src/nativeInterop/cinterop/pikoSqlite.def"))
             }
         }
     }
@@ -92,6 +95,8 @@ kotlin {
             implementation(libs.sqldelight.coroutines.extensions)
             // 纯 Kotlin Multiplatform Markdown AST 解析器（GFM 表格、删除线、任务列表、自动链接）
             implementation(libs.jetbrains.markdown)
+            // 全平台统一使用 AndroidX sqlite-bundled（Android、Desktop、iOS 共享现代 SQLite 3.50.1 引擎）
+            implementation(libs.androidx.sqlite.bundled)
         }
         // 两个目标都是 JVM：爬虫与字幕站的 HTML 解析用 jsoup，只写一份。
         // jvmShared* 源集由层级模板在目标落地后才创建，脚本期拿不到，用 matching + all 等它出现再挂依赖
@@ -101,7 +106,9 @@ kotlin {
             }
         }
         getByName("desktopMain").dependencies {
-            implementation(libs.sqlite.jdbc)
+            if (isWindowsArm64) {
+                runtimeOnly(project(":sqlite-woa64"))
+            }
         }
         commonTest.dependencies {
             implementation(kotlin("test"))

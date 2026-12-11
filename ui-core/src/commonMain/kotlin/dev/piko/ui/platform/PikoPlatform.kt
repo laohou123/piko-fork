@@ -54,6 +54,9 @@ interface PikoPlatform {
     /** 仅在系统托盘可用时提供。 */
     val closeToTray: PlatformToggle? get() = null
 
+    /** 打开新视频时复用并覆盖已有独立播放窗口（桌面端）。不支持独立多播放窗口的平台为 null，设置页隐藏该项。 */
+    val replacePlayerWindow: PlatformToggle? get() = null
+
     /**
      * 界面字体。汉字不在其中时由系统按系统语言挑后备字体，英文系统上会逐字混用日文与中文字体，
      * 需要的平台在这里给出一款带简体中文的字体。
@@ -247,6 +250,16 @@ interface PikoPlatform {
      * 不支持枚举的平台返回空列表。
      */
     suspend fun listSubtitleFonts(): List<String> = emptyList()
+
+    /**
+     * 异步播放一段纯波形合成的泛音（用于彩蛋交互）；不支持或无音频设备的平台为空实现。
+     */
+    fun playSynthTone(frequencyHz: Float, durationMs: Int = 2200) = Unit
+
+    /**
+     * 异步播放一整段已混音的 16-bit 小端单声道 PCM 音频，返回可随时中止播放的取消回调。
+     */
+    fun playSynthPcm16(pcm: ByteArray, sampleRate: Int = 44100): () -> Unit = {}
 }
 
 /** 播放器全屏状态栏的电池与网络快照，由各平台实现经 [PikoPlatform.observeSystemStatus] 推送。 */
@@ -479,25 +492,18 @@ interface PreviewBackend : PlaybackBackend {
 }
 
 @Immutable
-data class AppDisguiseOption(
-    val id: String,
-    val title: String,
-    val description: String,
-)
-
 /**
- * 移动端（Android）本地应用锁、最近任务隐私保护与图标伪装能力。
+ * 移动端（Android）本地应用锁与最近任务隐私保护能力。
  */
 interface AppSecurityController {
     val appLockEnabled: StateFlow<Boolean>
+    val lockOnScreenOffOnly: StateFlow<Boolean>
     val hideInRecents: StateFlow<Boolean>
-    val activeDisguiseId: StateFlow<String>
-    val disguiseOptions: List<AppDisguiseOption>
 
     fun canUseDeviceLock(): Boolean
     fun setAppLockEnabled(enabled: Boolean): Boolean
+    fun setLockOnScreenOffOnly(enabled: Boolean)
     fun setHideInRecents(enabled: Boolean)
-    fun selectDisguise(id: String): Boolean
 }
 
 val LocalPikoPlatform = staticCompositionLocalOf<PikoPlatform> {

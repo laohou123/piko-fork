@@ -290,6 +290,20 @@ jobs:
       - name: Verify classes
         run: java -Xverify:all desktopApp/package/VerifyClasses.java desktopApp/build/compose/binaries/main-release/app/Piko/app
 
+      - name: Verify bundled SQLite JNI
+        shell: pwsh
+        run: |
+          .\gradlew.bat :desktopApp:desktopTest --tests "*BundledNativesTest*" --tests "*DesktopPikoDownloadStorageTest*" `
+            --no-daemon --no-configuration-cache --stacktrace `
+            '-DGRADLE_ACTIONS_SKIP_BUILD_RESULT_CAPTURE=true' `
+            '-Dorg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC -Dfile.encoding=UTF-8' `
+            '-Dkotlin.daemon.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC'
+          $testExit = $LASTEXITCODE
+          Get-CimInstance Win32_Process -Filter "Name='java.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -like '*KotlinCompileDaemon*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          if ($testExit -ne 0) { exit $testExit }
+
       # SignPath 正式生产证书尚未就绪，暂时注释掉签名步骤，直接用构建出的应用目录打包
       # - name: Upload unsigned launcher
       #   id: unsigned-launcher
@@ -440,9 +454,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
-          pattern: '{piko-windows-*,windows-*-update-dist}'
+          pattern: 'windows-*-update-dist'
           path: in-dist
           merge-multiple: true
 
@@ -596,7 +610,7 @@ jobs:
       - uses: actions/checkout@v5
 
       # 合并六端正式产物与提前构建好的 Windows 差分包，排除 test job 上传的 windows-smoke-dist
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: '{piko-*,windows-*-update-dist,windows-deltas-dist}'
           path: dist
@@ -734,7 +748,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: ${{ needs.provenance.outputs.provenance-name }}
 

@@ -126,7 +126,7 @@ jobs:
                   flags["ios"] = True
               elif f.startswith(("app/", "shared/src/androidMain/")) or is_ui_platform_src(f, "androidMain"):
                   flags["android"] = True
-              elif f.startswith("desktopApp/"):
+              elif f.startswith(("desktopApp/", "sqlite-woa64/")):
                   flags["jvm"] = True
                   flags["desktop_unit"] = True
               elif f.startswith("shared/src/desktopMain/"):
@@ -241,7 +241,7 @@ jobs:
             if (Test-Path desktopApp/build/reports/tests) {
               Copy-Item desktopApp/build/reports/tests desktopApp/build/reports/tests-attempt1 -Recurse -Force
             }
-            .\gradlew.bat :desktopApp:desktopTest --stacktrace --rerun-tasks
+            .\gradlew.bat :desktopApp:desktopTest --stacktrace --rerun-tasks --refresh-dependencies
           }
 
       - name: Upload test report
@@ -254,6 +254,48 @@ jobs:
             desktopApp/build/reports/tests-attempt1
           if-no-files-found: ignore
           retention-days: 7
+
+  # Windows ARM64 上验证 :sqlite-woa64 原生编译产物与 sqlite-bundled JNI 加载及 WAL 连接池
+  desktop-unit-arm64:
+    needs: [changes]
+    if: needs.changes.outputs.desktop_unit == 'true'
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/checkout@v5
+        if: format('{0}', inputs.sdk-main) != 'false'
+        with:
+          repository: NihilDigit/pikpak-kotlin
+          path: pikpak-kotlin
+
+      - name: Build against the SDK source
+        if: format('{0}', inputs.sdk-main) != 'false'
+        shell: bash
+        run: echo "pikpak.sdk.dir=pikpak-kotlin" >> local.properties
+
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: zulu
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Verify bundled SQLite on Windows ARM64
+        shell: pwsh
+        run: |
+          .\gradlew.bat :shared:desktopTest --tests "*PikoTreeDatabaseFactoryTest*" `
+            :desktopApp:desktopTest --tests "*BundledNativesTest*" --tests "*DesktopPikoDownloadStorageTest*" `
+            --no-daemon --no-configuration-cache --stacktrace `
+            '-DGRADLE_ACTIONS_SKIP_BUILD_RESULT_CAPTURE=true' `
+            '-Dorg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC -Dfile.encoding=UTF-8' `
+            '-Dkotlin.daemon.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC'
+          $testExit = $LASTEXITCODE
+          Get-CimInstance Win32_Process -Filter "Name='java.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -like '*KotlinCompileDaemon*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          if ($testExit -ne 0) { exit $testExit }
 
   # 凭据存进钥匙串的行为（-U 覆盖、-i 的行长上限、锁着时的退出码）只能在真实的 macOS 上验
   macos-keychain:
@@ -430,7 +472,7 @@ jobs:
           force-avd-creation: false
           emulator-options: -no-metrics -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: false
-          script: echo "AVD snapshot created"; pkill -9 -f crashpad_handler 2>/dev/null || true
+          script: echo "AVD snapshot created"; pkill -9 -f '[c]rashpad_handler' 2>/dev/null || true
 
       - name: Prepare instrumentation runner script
         shell: bash
@@ -440,7 +482,7 @@ jobs:
           set -euo pipefail
           # Android 模拟器退出后 crashpad_handler 常残留并占住 stdout/stderr 管道，导致 runner 无限挂起；
           # Linux /proc/<pid>/comm 上限 15 字符（crashpad_handler 为 16 字符），pkill 必须带 -f 匹配完整命令行
-          trap 'pkill -9 -f crashpad_handler 2>/dev/null || true' EXIT
+          trap 'pkill -9 -f "[c]rashpad_handler" 2>/dev/null || true' EXIT
           mkdir -p test-logs
           APP_APK="$(find apks -name '*debug.apk' ! -name '*androidTest*' | head -n 1)"
           TEST_APK="$(find apks -name '*androidTest*.apk' | head -n 1)"

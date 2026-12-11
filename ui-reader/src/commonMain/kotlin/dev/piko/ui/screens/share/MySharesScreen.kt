@@ -24,9 +24,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material.icons.outlined.BookmarkRemove
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.FilledTonalToggleButton
+import androidx.compose.material3.FilledTonalToggleButtonDefaults
+import dev.piko.ui.components.connectedToggleShapes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.backhandler.BackHandler
@@ -86,10 +92,12 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import dev.piko.shared.state.FollowedSharesState
 import dev.piko.shared.state.MySharesState
 import dev.piko.shared.state.ShareCreateState
 import dev.piko.ui.LocalPikoServices
 import dev.piko.ui.adaptive.readableSidePadding
+import dev.piko.ui.components.CompactProgressIndicator
 import dev.piko.ui.components.ContextMenuArea
 import dev.piko.ui.components.FileListLeadingVisual
 import dev.piko.ui.components.FileListItem
@@ -109,7 +117,9 @@ import dev.piko.ui.components.SheetAction
 import dev.piko.ui.components.TooltipIconButton
 import dev.piko.ui.components.toReadableSize
 import dev.piko.ui.platform.LocalPikoPlatform
+import io.github.nihildigit.pikpak.FileKind
 import io.github.nihildigit.pikpak.FileStat
+import io.github.nihildigit.pikpak.FollowedShare
 import io.github.nihildigit.pikpak.ShareStatus
 import io.github.nihildigit.pikpak.ShareSummary
 import androidx.compose.ui.graphics.Color
@@ -126,29 +136,44 @@ import kotlinx.coroutines.launch
  *
  * [onBackClick] 为 null 时不显示返回按钮。
  */
+private enum class ShareListTab { Created, Followed }
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun MySharesScreen(
     onBackClick: (() -> Unit)?,
     /** 在网盘里打开源文件所在的文件夹并标出它，找不到返回 false。 */
     onLocate: suspend (fileId: String) -> Boolean,
+    /** 在应用内打开一个分享链接以浏览或转存内容；为 null 时回退系统浏览器。 */
+    onOpenShare: ((shareUrl: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = LocalRootSnackbar.current
     val services = LocalPikoServices.current
     val platform = LocalPikoPlatform.current
-    val state = remember { MySharesState(services.driveRepository, scope) }
+    val state = remember(services.driveRepository) { MySharesState(services.driveRepository, scope) }
+    val followedState = remember(services.driveRepository) { FollowedSharesState(services.driveRepository, scope) }
+    var activeTab by remember { mutableStateOf(ShareListTab.Created) }
+    var followedLoadedOnce by remember(followedState) { mutableStateOf(false) }
     val isSpoilerBlurEnabled by services.preferences.spoilerBlurFlow.collectAsStateWithLifecycle(
         initialValue = services.preferences.currentSnapshot.spoilerBlurEnabled,
     )
     val gridState = rememberLazyGridState()
+    val followedGridState = rememberLazyGridState()
     var confirmCancel by remember { mutableStateOf<ShareSummary?>(null) }
 
     LaunchedEffect(state) {
         state.load()
     }
+    LaunchedEffect(activeTab, followedState) {
+        if (activeTab == ShareListTab.Followed && !followedLoadedOnce) {
+            followedLoadedOnce = true
+            followedState.load()
+        }
+    }
     ObserveMessages(state.messages, snackbarHostState)
+    ObserveMessages(followedState.messages, snackbarHostState)
     // 离底部还有几行时就取下一页，滚到底时新内容已经在了
     val nearEnd by remember {
         derivedStateOf {
@@ -156,10 +181,19 @@ fun MySharesScreen(
             last >= gridState.layoutInfo.totalItemsCount - LOAD_MORE_THRESHOLD
         }
     }
+    val followedNearEnd by remember {
+        derivedStateOf {
+            val last = followedGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: return@derivedStateOf false
+            last >= followedGridState.layoutInfo.totalItemsCount - LOAD_MORE_THRESHOLD
+        }
+    }
     // 连同「能不能取」一起看：只看 nearEnd 的话，一页接完仍停在底部时它一直是 true、不再发出，
     // 后面的页就取不到了。取失败后 canAutoLoadMore 为 false，改由底部的「重试」接着取
     LaunchedEffect(state, gridState) {
         snapshotFlow { nearEnd && state.canAutoLoadMore }.collect { if (it) state.loadMore() }
+    }
+    LaunchedEffect(followedState, followedGridState) {
+        snapshotFlow { followedNearEnd && followedState.canAutoLoadMore }.collect { if (it) followedState.loadMore() }
     }
 
     // 有提取码时一并复制，按钮统一叫「复制链接」：链接不带提取码发出去对方打不开，没有只要链接的时候。
@@ -180,10 +214,19 @@ fun MySharesScreen(
         scope.launch { snackbarHostState.showSnackbar(tr("已复制提取码", "Access code copied", "アクセスコードをコピーしました", "접근 코드를 복사했습니다", "已複製提取碼"), withDismissAction = true) }
     }
 
+    var locatingCreatedShareId by remember { mutableStateOf<String?>(null) }
+    var locatingFollowedShareId by remember { mutableStateOf<String?>(null) }
+
     fun locate(share: ShareSummary) {
+        if (locatingCreatedShareId != null) return
         val id = state.sourceId(share)
+        locatingCreatedShareId = share.shareId
         scope.launch {
-            if (id == null || !onLocate(id)) snackbarHostState.showSnackbar(tr("找不到源文件，可能已被移动或删除", "Source file not found; it may have moved or been deleted", "元のファイルが見つかりません。移動または削除された可能性があります", "원본 파일을 찾을 수 없습니다. 이동되거나 삭제되었을 수 있습니다", "找不到來源檔案，可能已被移動或刪除"), withDismissAction = true)
+            try {
+                if (id == null || !onLocate(id)) snackbarHostState.showSnackbar(tr("找不到源文件，可能已被移动或删除", "Source file not found; it may have moved or been deleted", "元のファイルが見つかりません。移動または削除された可能性があります", "원본 파일을 찾을 수 없습니다. 이동되거나 삭제되었을 수 있습니다", "找不到來源檔案，可能已被移動或刪除"), withDismissAction = true)
+            } finally {
+                if (locatingCreatedShareId == share.shareId) locatingCreatedShareId = null
+            }
         }
     }
 
@@ -195,8 +238,52 @@ fun MySharesScreen(
         SheetAction(Icons.Outlined.LinkOff, tr("取消分享", "Revoke share", "共有を解除", "공유 취소", "取消分享"), onClick = { confirmCancel = share }, destructive = true),
     )
 
-    val selecting = state.selectedIds.isNotEmpty()
+    fun openShareLink(url: String) {
+        if (url.isEmpty()) return
+        if (onOpenShare != null) onOpenShare(url) else platform.openUrl(url)
+    }
+
+    fun copyFollowedUrl(share: FollowedShare) {
+        if (share.shareUrl.isEmpty()) return
+        platform.copyToClipboard(tr("分享链接", "Share link", "共有リンク", "공유 링크", "分享連結"), share.shareUrl)
+        scope.launch { snackbarHostState.showSnackbar(tr("已复制分享链接", "Share link copied", "共有リンクをコピーしました", "공유 링크를 복사했습니다", "已複製分享連結"), withDismissAction = true) }
+    }
+
+    fun locateFollowed(share: FollowedShare) {
+        if (locatingFollowedShareId != null) return
+        locatingFollowedShareId = share.shareId
+        scope.launch {
+            try {
+                val id = followedState.locateSavedItemId(share)
+                if (id == null || !onLocate(id)) {
+                    snackbarHostState.showSnackbar(
+                        tr("网盘中未找到已转存的文件", "No saved files found in drive", "ドライブに保存済みファイルが見つかりません", "드라이브에서 저장된 파일을 찾을 수 없습니다", "雲端硬碟中找不到已轉存的檔案"),
+                        withDismissAction = true,
+                    )
+                }
+            } finally {
+                if (locatingFollowedShareId == share.shareId) locatingFollowedShareId = null
+            }
+        }
+    }
+
+    fun actionsForFollowed(share: FollowedShare): List<SheetAction> = buildList {
+        if (share.isOk) {
+            add(SheetAction(Icons.Outlined.Link, tr("查看分享内容", "View share", "共有内容を見る", "공유 내용 보기", "查看分享內容"), onClick = { openShareLink(share.shareUrl) }))
+            add(SheetAction(Icons.Outlined.FolderOpen, tr("在网盘中显示", "Show in drive", "ドライブで表示", "드라이브에서 보기", "在雲端硬碟中顯示"), onClick = { locateFollowed(share) }))
+            add(SheetAction(Icons.Outlined.ContentCopy, tr("复制链接", "Copy link", "リンクをコピー", "링크 복사", "複製連結"), onClick = { copyFollowedUrl(share) }))
+            add(SheetAction(Icons.AutoMirrored.Outlined.OpenInNew, tr("在浏览器中打开", "Open in browser", "ブラウザーで開く", "브라우저에서 열기", "在瀏覽器中開啟"), onClick = { platform.openUrl(share.shareUrl) }))
+        }
+        add(SheetAction(Icons.Outlined.BookmarkRemove, tr("取消关注", "Unfollow", "フォロー解除", "팔로우 취소", "取消關注"), onClick = { followedState.unfollow(share) }, destructive = true))
+    }
+
+    val selecting = activeTab == ShareListTab.Created && state.selectedIds.isNotEmpty()
     val allSelected = state.shares.isNotEmpty() && state.selectedIds.size == state.shares.size
+    val activeCount = if (activeTab == ShareListTab.Created) state.shares.size else followedState.totalCount
+    val activeRefreshing = if (activeTab == ShareListTab.Created) state.isRefreshing else followedState.isRefreshing
+    val refreshActive: () -> Unit = {
+        if (activeTab == ShareListTab.Created) state.load(refresh = true) else followedState.load(refresh = true)
+    }
     val toggleSelectAll: () -> Unit = {
         if (allSelected) {
             state.clearSelection()
@@ -209,12 +296,13 @@ fun MySharesScreen(
 
     // 按列表眼下的位置换色，取消几项后列表变短回到顶端，顶栏跟着回来，见 rememberListScrollTint
     val topBarScrollBehavior = rememberListScrollTint {
-        gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0
+        val currentGrid = if (activeTab == ShareListTab.Created) gridState else followedGridState
+        currentGrid.firstVisibleItemIndex == 0 && currentGrid.firstVisibleItemScrollOffset == 0
     }
     PikoScaffold(
         modifier = modifier.fillMaxSize(),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        // 有外框时：没有分类，不放标签，页名写在岛的页眉开头；有选中项时退出多选在最左端避免贴近窗口关闭键
+        // 有外框时：页名写在岛的页眉开头；有选中项时退出多选在最左端避免贴近窗口关闭键
         island = IslandPage(
             header = {
                 if (selecting) {
@@ -234,9 +322,9 @@ fun MySharesScreen(
                     )
                 } else {
                     IslandTitle(tr("我的分享", "My shares", "自分の共有", "내 공유", "我的分享"))
-                    if (state.shares.isNotEmpty()) {
+                    if (activeCount > 0) {
                         Text(
-                            tr("${state.shares.size} 个", "${enCount(state.shares.size, "share", "shares")}", "${state.shares.size} 件", "공유 ${state.shares.size}개", "${state.shares.size} 個"),
+                            tr("$activeCount 个", "${enCount(activeCount, "share", "shares")}", "$activeCount 件", "공유 ${activeCount}개", "$activeCount 個"),
                             style = MaterialTheme.typography.labelLarge.tabular,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(start = 8.dp),
@@ -246,8 +334,8 @@ fun MySharesScreen(
                     TooltipIconButton(
                         icon = Icons.Outlined.Refresh,
                         label = tr("刷新", "Refresh", "更新", "새로고침", "重新整理"),
-                        onClick = { state.load(refresh = true) },
-                        enabled = !state.isRefreshing,
+                        onClick = refreshActive,
+                        enabled = !activeRefreshing,
                     )
                 }
             },
@@ -278,7 +366,7 @@ fun MySharesScreen(
                     )
                 } else {
                     listOf(
-                        iconBarItem(Icons.Outlined.Refresh, tr("刷新", "Refresh", "更新", "새로고침", "重新整理"), { state.load(refresh = true) }, priority = PinnedPriority, enabled = !state.isRefreshing),
+                        iconBarItem(Icons.Outlined.Refresh, tr("刷新", "Refresh", "更新", "새로고침", "重新整理"), refreshActive, priority = PinnedPriority, enabled = !activeRefreshing),
                     )
                 },
             )
@@ -290,6 +378,88 @@ fun MySharesScreen(
                 .padding(top = innerPadding.calculateTopPadding())
                 .consumeWindowInsets(innerPadding),
         ) {
+            if (!selecting) {
+                ShareListTabRow(
+                    activeTab = activeTab,
+                    onSelectTab = { tab ->
+                        if (tab != activeTab) {
+                            state.clearSelection()
+                            activeTab = tab
+                        }
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
+            if (activeTab == ShareListTab.Followed) {
+                FirstScreenState(
+                    isLoading = followedState.isLoading,
+                    error = followedState.loadError,
+                    isEmpty = followedState.shares.isEmpty(),
+                    onRetry = { followedState.load() },
+                    skeleton = { FileListSkeleton(Modifier.padding(horizontal = 8.dp)) },
+                ) {
+                    RefreshBox(
+                        isRefreshing = followedState.isRefreshing,
+                        onRefresh = { followedState.load(refresh = true) },
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        if (followedState.shares.isEmpty()) {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                PikoEmptyState(
+                                    title = tr("还没有关注的分享", "No followed shares", "フォロー中の共有はありません", "팔로우한 공유가 없습니다", "還沒有關注的分享"),
+                                    description = tr("打开分享链接并关注后，会显示在这里", "Open a share link and follow it to see it here", "共有リンクを開いてフォローすると、ここに表示されます", "공유 링크를 열고 팔로우하면 여기에 표시됩니다", "開啟分享連結並關注後，會顯示在這裡"),
+                                )
+                            }
+                        } else {
+                            PikoItemGrid(
+                                state = followedGridState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = innerPadding.calculateBottomPadding() + 16.dp),
+                            ) {
+                                items(items = followedState.shares, key = { it.shareId }) { share ->
+                                    ContextMenuArea(
+                                        actions = { actionsForFollowed(share) },
+                                        modifier = Modifier.animateItem().padding(4.dp),
+                                    ) {
+                                        FollowedShareCard(
+                                            share = share,
+                                            isSpoilerBlurred = isSpoilerBlurEnabled && share.thumbnail.isNotEmpty(),
+                                            isLocating = locatingFollowedShareId == share.shareId,
+                                            onLocate = { locateFollowed(share) },
+                                            onOpen = { openShareLink(share.shareUrl) },
+                                            onCopy = { copyFollowedUrl(share) },
+                                            onUnfollow = { followedState.unfollow(share) },
+                                        )
+                                    }
+                                }
+                                if (followedState.isLoadingMore) {
+                                    fullLineItem(key = "followed_loading_more") {
+                                        Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                                            InlineLoadingIndicator()
+                                        }
+                                    }
+                                } else if (followedState.loadMoreFailed) {
+                                    fullLineItem(key = "followed_load_more_failed") {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                stringResource(Res.string.text_failed_to_load_more_shares),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            TextButton(onClick = followedState::loadMore) { Text(stringResource(Res.string.common_retry)) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
             FirstScreenState(
                 isLoading = state.isLoading,
                 error = state.loadError,
@@ -337,6 +507,7 @@ fun MySharesScreen(
                                         onClick = if (selecting) ({ state.toggleSelected(share.shareId) }) else null,
                                         preview = preview,
                                         isSpoilerBlurred = isSpoilerBlurEnabled && preview?.thumbnailLink?.isNotEmpty() == true,
+                                        isLocating = locatingCreatedShareId == share.shareId,
                                         onLocate = { locate(share) },
                                         onCopy = { copy(share) },
                                         onCopyUrlOnly = { copyUrlOnly(share) },
@@ -372,6 +543,7 @@ fun MySharesScreen(
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -440,6 +612,7 @@ private fun ShareCard(
     /** 打开分享后的第一项，有缩略图时用它；还没取到或取不到时为 null，画类型图标。 */
     preview: FileStat?,
     isSpoilerBlurred: Boolean,
+    isLocating: Boolean,
     onLocate: () -> Unit,
     onCopy: () -> Unit,
     onCopyUrlOnly: () -> Unit,
@@ -528,7 +701,13 @@ private fun ShareCard(
                     Text(if (share.isOk) tr("取消分享", "Revoke share", "共有を解除", "공유 취소", "取消分享") else tr("删除记录", "Delete record", "記録を削除", "기록 삭제", "刪除紀錄"))
                 }
                 if (share.isOk) {
-                    TooltipIconButton(Icons.Outlined.FolderOpen, tr("在网盘中显示", "Show in drive", "ドライブで表示", "드라이브에서 보기", "在雲端硬碟中顯示"), onLocate)
+                    if (isLocating) {
+                        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                            CompactProgressIndicator(size = 18.dp)
+                        }
+                    } else {
+                        TooltipIconButton(Icons.Outlined.FolderOpen, tr("在网盘中显示", "Show in drive", "ドライブで表示", "드라이브에서 보기", "在雲端硬碟中顯示"), onLocate)
+                    }
                     Spacer(Modifier.width(4.dp))
                     val tonalColors = if (isEInk) {
                         ButtonDefaults.filledTonalButtonColors(containerColor = Color.White, contentColor = Color.Black)
@@ -630,7 +809,9 @@ private fun ShareSummary.contentLabel(): String {
 
 private fun ShareSummary.createdLabel(): String? = formatOffsetDate(createTime)
 
-private fun ShareSummary.statusLabel(): String = when (shareStatus) {
+private fun ShareSummary.statusLabel(): String = shareStatusLabel(shareStatus, shareStatusText)
+
+private fun shareStatusLabel(shareStatus: String, shareStatusText: String): String = when (shareStatus) {
     ShareStatus.DELETED -> tr("已失效", "Invalid", "無効", "무효", "已失效")
     ShareStatus.EXPIRED -> tr("已过期", "Expired", "期限切れ", "만료됨", "已過期")
     ShareStatus.AUDITING -> tr("审核中", "Under review", "審査中", "검토 중", "審核中")
@@ -641,4 +822,163 @@ private fun ShareSummary.statusLabel(): String = when (shareStatus) {
 private fun ShareSummary.expirationLabel(): String? {
     if (expirationAt == "-1" || expirationDays == "-1") return tr("永久", "Never expires", "無期限", "영구", "永久")
     return formatOffsetDate(expirationAt)?.let { tr("至 $it", "Until $it", "${it}まで", "${it}까지", "至 $it") }
+}
+
+private fun FollowedShare.expirationLabel(): String? {
+    formatOffsetDate(expirationAt)?.let { return tr("至 $it", "Until $it", "${it}まで", "${it}까지", "至 $it") }
+    if (expirationAt == "-1" || (expirationAt.isEmpty() && shareExpireTime == "-1")) {
+        return tr("永久", "Never expires", "無期限", "영구", "永久")
+    }
+    return null
+}
+
+private fun FollowedShare.leadingFile(): FileStat = FileStat(
+    kind = if (iconLink.contains("folder", ignoreCase = true)) FileKind.FOLDER else FileKind.FILE,
+    name = shareName,
+    thumbnailLink = thumbnail,
+)
+
+private val SHARE_LIST_TABS = ShareListTab.entries
+
+private fun ShareListTab.label(): String = when (this) {
+    ShareListTab.Created -> tr("已创建", "Created", "作成済み", "만든 공유", "已建立")
+    ShareListTab.Followed -> tr("已关注", "Followed", "フォロー中", "팔로우 중", "已關注")
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun ShareListTabRow(
+    activeTab: ShareListTab,
+    onSelectTab: (ShareListTab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isEInk = LocalAppearance.current.isEInk
+    val toggleColors = if (isEInk) {
+        FilledTonalToggleButtonDefaults.colors(
+            containerColor = Color.White,
+            contentColor = Color.Black,
+            checkedContainerColor = Color.Black,
+            checkedContentColor = Color.White,
+        )
+    } else {
+        FilledTonalToggleButtonDefaults.colors()
+    }
+    Row(
+        modifier = modifier.selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SHARE_LIST_TABS.forEachIndexed { index, tab ->
+            FilledTonalToggleButton(
+                checked = activeTab == tab,
+                onCheckedChange = { if (it) onSelectTab(tab) },
+                shapes = connectedToggleShapes(index, SHARE_LIST_TABS.size),
+                colors = toggleColors,
+                border = if (isEInk) BorderStroke(1.dp, Color.Black) else null,
+            ) {
+                Text(tab.label(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun FollowedShareCard(
+    share: FollowedShare,
+    isSpoilerBlurred: Boolean,
+    isLocating: Boolean,
+    onLocate: () -> Unit,
+    onOpen: () -> Unit,
+    onCopy: () -> Unit,
+    onUnfollow: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val isEInk = LocalAppearance.current.isEInk
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = if (isEInk) Color.White else colors.surfaceContainerLow,
+        border = if (isEInk) BorderStroke(1.dp, Color.Black) else null,
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (share.isOk) Modifier.clickable(onClick = onOpen) else Modifier),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FileListLeadingVisual(file = share.leadingFile(), isSpoilerBlurred = isSpoilerBlurred, size = 56.dp)
+                Spacer(Modifier.width(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = share.shareName.ifBlank { share.shareId },
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val subtitle = if (share.isOk) {
+                        share.shareUserName.ifBlank { null }
+                    } else {
+                        shareStatusLabel(share.shareStatus, share.shareStatusText)
+                    }
+                    if (subtitle != null) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (share.isOk) colors.onSurfaceVariant else colors.error,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                formatOffsetDate(share.followTime)?.let {
+                    ShareStat(tr("关注于", "Followed", "フォロー日", "팔로우", "關注於"), it)
+                }
+                formatOffsetDate(share.shareUpdateTime)?.let {
+                    ShareStat(tr("最近更新", "Updated", "最終更新", "최근 업데이트", "最近更新"), it)
+                }
+                share.expirationLabel()?.let {
+                    ShareStat(tr("有效期", "Expiration", "有効期限", "유효 기간", "有效期"), it)
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                    onClick = onUnfollow,
+                    shapes = ButtonDefaults.shapes(),
+                    colors = ButtonDefaults.textButtonColors(contentColor = colors.error),
+                ) {
+                    Text(tr("取消关注", "Unfollow", "フォロー解除", "팔로우 취소", "取消關注"))
+                }
+                if (share.isOk) {
+                    TooltipIconButton(
+                        icon = Icons.Outlined.ContentCopy,
+                        label = tr("复制链接", "Copy link", "リンクをコピー", "링크 복사", "複製連結"),
+                        onClick = onCopy,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    FilledTonalButton(
+                        onClick = onLocate,
+                        enabled = !isLocating,
+                        shapes = ButtonDefaults.shapes(),
+                        colors = if (isEInk) {
+                            ButtonDefaults.filledTonalButtonColors(containerColor = Color.White, contentColor = Color.Black)
+                        } else {
+                            ButtonDefaults.filledTonalButtonColors()
+                        },
+                        border = if (isEInk) BorderStroke(1.dp, Color.Black) else null,
+                    ) {
+                        if (isLocating) {
+                            CompactProgressIndicator(size = 16.dp)
+                        } else {
+                            Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr("在网盘中显示", "Show in drive", "ドライブで表示", "드라이브에서 보기", "在雲端硬碟中顯示"))
+                    }
+                }
+            }
+        }
+    }
 }

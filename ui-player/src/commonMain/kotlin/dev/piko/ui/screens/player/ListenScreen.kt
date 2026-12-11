@@ -141,7 +141,7 @@ import dev.piko.shared.media.player.ListenLayoutConfig
 import dev.piko.shared.media.player.ListenQuickChip
 import dev.piko.shared.media.player.PlayerScreenState
 import dev.piko.shared.media.player.PlaylistEntry
-import dev.piko.ui.components.InlineLoadingIndicator
+import dev.piko.ui.components.CompactProgressIndicator
 import dev.piko.ui.components.PikoDialog
 import dev.piko.ui.components.PikoSheet
 import dev.piko.ui.components.TooltipIconButton
@@ -365,6 +365,7 @@ fun ListenScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .windowDragArea(enabled = !listenModalOpen)
                     .padding(start = 8.dp, end = 8.dp, top = 6.dp + topChromePadding, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -377,7 +378,7 @@ fun ListenScreen(
                         modifier = Modifier.captionExclusion(),
                     )
                 }
-                Spacer(Modifier.weight(1f).height(40.dp).windowDragArea(enabled = !listenModalOpen))
+                Spacer(Modifier.weight(1f))
                 if (onSwitchToVideo != null) {
                     FilledTonalButton(
                         onClick = onSwitchToVideo,
@@ -861,7 +862,7 @@ internal fun ListenMainContent(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.padding(bottom = 8.dp),
             ) {
-                InlineLoadingIndicator()
+                CompactProgressIndicator(size = 18.dp)
                 if (!loadingSpeedText.isNullOrBlank()) {
                     Text(
                         text = loadingSpeedText,

@@ -939,73 +939,117 @@ class InstantSheetState private constructor(
         fun locateFolderId(): String =
             resolvedFolders.entries.filter { it.key.isNotEmpty() && '/' !in it.key }.singleOrNull()?.value ?: target.id
         return try {
+            fun formatStreamSummary(foldersScanned: Int, filesCollected: Int, filesSaved: Int, currentFolderName: String?): String = buildString {
+                if (filesSaved > 0) {
+                    append(
+                        tr(
+                            "已保存 $filesSaved 项，已扫描 $foldersScanned 个目录，发现 $filesCollected 项",
+                            "Saved ${enCount(filesSaved, "item", "items")}, scanned ${enCount(foldersScanned, "folder", "folders")}, found ${enCount(filesCollected, "item", "items")}",
+                            "$filesSaved 項目を保存済み、$foldersScanned フォルダーをスキャン、$filesCollected 項目を検出",
+                            "${filesSaved}개 항목 저장됨, 폴더 ${foldersScanned}개 스캔, ${filesCollected}개 항목 발견",
+                            "已儲存 $filesSaved 項，已掃描 $foldersScanned 個目錄，發現 $filesCollected 項",
+                        ),
+                    )
+                } else {
+                    append(
+                        tr(
+                            "已扫描 $foldersScanned 个目录，发现 $filesCollected 项",
+                            "Scanned ${enCount(foldersScanned, "folder", "folders")}, found ${enCount(filesCollected, "item", "items")}",
+                            "$foldersScanned フォルダーをスキャン、$filesCollected 項目を検出",
+                            "폴더 ${foldersScanned}개 스캔, ${filesCollected}개 항목 발견",
+                            "已掃描 $foldersScanned 個目錄，發現 $filesCollected 項",
+                        ),
+                    )
+                }
+                val currentName = currentFolderName?.takeIf { it.isNotBlank() }
+                if (currentName != null && currentName != title) {
+                    append("（")
+                    append(currentName)
+                    append("）")
+                }
+            }
             val streamResult = browser.streamSelectedForVault(
                 onProgress = { progress ->
                     if (attemptId != null) {
-                        val currentName = progress.currentFolderName.takeIf { it.isNotBlank() }
-                        val scanSummary = buildString {
-                            append(
-                                tr(
-                                    "已扫描 ${progress.foldersScanned} 个目录，读取 ${progress.filesCollected} 项",
-                                    "Scanned ${enCount(progress.foldersScanned, "folder", "folders")}, read ${enCount(progress.filesCollected, "item", "items")}",
-                                    "${progress.foldersScanned} フォルダーをスキャン、${progress.filesCollected} 項目を読み込み",
-                                    "폴더 ${progress.foldersScanned}개 스캔, ${progress.filesCollected}개 항목 읽음",
-                                    "已掃描 ${progress.foldersScanned} 個目錄，讀取 ${progress.filesCollected} 項",
-                                ),
-                            )
-                            if (currentName != null && currentName != title) {
-                                append("（")
-                                append(currentName)
-                                append("）")
-                            }
-                        }
                         val hasSavedAny = progress.filesSaved > 0
                         saveRecords.updateAttemptProgress(
                             id = attemptId,
                             account = account,
                             done = progress.filesSaved,
-                            total = if (hasSavedAny) maxOf(progress.filesCollected, progress.filesSaved) else 0,
+                            // 边扫边存时最终总数未知，保持不确定进度条，避免随扫描发现更多文件而倒退拉长
+                            total = 0,
                             status = if (hasSavedAny) {
                                 tr("正在以引用保存", "Saving as references", "参照として保存中", "참조로 저장 중", "正在以引用儲存")
                             } else {
                                 tr("正在扫描分享目录", "Scanning shared folders", "共有フォルダーをスキャン中", "공유 폴더 스캔 중", "正在掃描分享目錄")
                             },
-                            detail = scanSummary,
+                            detail = formatStreamSummary(progress.foldersScanned, progress.filesCollected, progress.filesSaved, progress.currentFolderName),
                         )
                     }
                 },
             ) { batch ->
-                val batchTotal = maxOf(createdIds.size + batch.size, browser.vaultProgress?.filesCollected ?: 0)
-                val ids = instantRepo.saveReferences(
-                    items = batch,
-                    targetParentId = target.id,
-                    keepStructure = true,
-                    names = emptyMap(),
-                    existingFolders = resolvedFolders,
-                    vault = vault,
-                    source = source,
-                    targetIsFreshFolder = false,
-                    knownMetaLookup = driveRepo.knownVaultMetaLookupFor(batch),
-                    onFolderCreated = recordNewFolder,
-                    onFoldersResolved = { resolvedFolders = it },
-                    onFreshVaultFolders = { freshIds ->
-                        if (driveRepo.currentAccount == account) driveRepo.rememberFullyVaulted(freshIds)
-                    },
-                    onProgress = { batchDone, _, status, detail ->
-                        if (attemptId != null) {
-                            saveRecords.updateAttemptProgress(
-                                id = attemptId,
-                                account = account,
-                                done = createdIds.size + batchDone.coerceAtMost(batch.size),
-                                total = batchTotal,
-                                status = status,
-                                detail = detail,
-                            )
-                        }
-                    },
-                ) { members ->
-                    if (driveRepo.currentAccount == account) driveRepo.vaultTrees.merge(members)
-                }.getOrThrow()
+                val ledger = driveRepo.vaultLedger
+                val ids = if (ledger != null) {
+                    val outcome = ledger.importTree(
+                        account = account,
+                        anchorFolderId = target.id,
+                        containerName = null,
+                        items = batch,
+                        names = emptyMap(),
+                        keepStructure = true,
+                        source = source,
+                        knownMetaLookup = driveRepo.knownVaultMetaLookupFor(batch),
+                    ).getOrThrow()
+                    if (attemptId != null) {
+                        val vp = browser.vaultProgress
+                        val savedNow = createdIds.size + outcome.confirmedByPath.size
+                        saveRecords.updateAttemptProgress(
+                            id = attemptId,
+                            account = account,
+                            done = savedNow,
+                            total = 0,
+                            status = tr("正在以引用保存", "Saving as references", "参照として保存中", "참조로 저장 중", "正在以引用儲存"),
+                            detail = vp?.let { formatStreamSummary(it.foldersScanned, it.filesCollected, savedNow, it.currentFolderName) },
+                        )
+                    }
+                    if (driveRepo.currentAccount == account && outcome.touchedFolders.isNotEmpty()) {
+                        driveRepo.applyChange(dev.piko.shared.data.DriveChange.ContentsChanged(outcome.touchedFolders))
+                    }
+                    batch.mapNotNull { outcome.confirmedByPath[it.file.path] }
+                } else {
+                    instantRepo.saveReferences(
+                        items = batch,
+                        targetParentId = target.id,
+                        keepStructure = true,
+                        names = emptyMap(),
+                        existingFolders = resolvedFolders,
+                        vault = vault,
+                        source = source,
+                        targetIsFreshFolder = false,
+                        knownMetaLookup = driveRepo.knownVaultMetaLookupFor(batch),
+                        onFolderCreated = recordNewFolder,
+                        onFoldersResolved = { resolvedFolders = it },
+                        onFreshVaultFolders = { freshIds ->
+                            if (driveRepo.currentAccount == account) driveRepo.rememberFullyVaulted(freshIds)
+                        },
+                        onProgress = { batchDone, _, status, detail ->
+                            if (attemptId != null) {
+                                val vp = browser.vaultProgress
+                                val savedNow = createdIds.size + batchDone.coerceAtMost(batch.size)
+                                saveRecords.updateAttemptProgress(
+                                    id = attemptId,
+                                    account = account,
+                                    done = savedNow,
+                                    total = 0,
+                                    status = status,
+                                    detail = detail ?: vp?.let { formatStreamSummary(it.foldersScanned, it.filesCollected, savedNow, it.currentFolderName) },
+                                )
+                            }
+                        },
+                    ) { members ->
+                        if (driveRepo.currentAccount == account) driveRepo.vaultTrees.merge(members)
+                    }.getOrThrow()
+                }
                 createdIds += ids
                 totalBytes += batch.sumOf { it.file.size }
                 Result.success(ids.size)
@@ -1095,10 +1139,79 @@ class InstantSheetState private constructor(
         val name = driveFolderName(naming.folderNameToSave)
         if (!startInstantAttempt(target, toSave, name, containerName = name, names = naming.fileNames, keepStructure = true)) return Result.failure(IllegalStateException(errorMessage))
         saveParent = target
-        val folderId = driveRepo.createFolder(target.id, name).getOrElse { err ->
+        val ref = effectiveSaveAsReference
+        val ledger = driveRepo.vaultLedger
+        if (ref && ledger != null) {
+            val account = requireNotNull(saveAccount)
+            val attemptId = instantAttemptId
+            val outcome = ledger.importTree(
+                account = account,
+                anchorFolderId = target.id,
+                containerName = name,
+                items = toSave,
+                names = naming.fileNames,
+                keepStructure = true,
+                source = referenceSource(),
+                knownMetaLookup = driveRepo.knownVaultMetaLookupFor(toSave),
+            ).getOrElse { err ->
+                val receipt = InstantSaveReceipt(account, target.id, failed = toSave.mapTo(HashSet()) { it.file.path })
+                errorMessage = dev.piko.shared.notice.PikoErrorMapper.failure(tr("以引用保存", "Save as references", "参照として保存", "참조로 저장", "以引用儲存"), err)
+                saveIssue = receipt
+                attemptId?.let { saveRecords.finishAttempt(it, receipt) }
+                return Result.failure(InstantSaveIncomplete(receipt, err))
+            }
+            val virtualContainerId = outcome.containerFolderId ?: target.id
+            val folder = PikoPathBreadcrumb(virtualContainerId, name)
+            val ids = toSave.filter { it.file.gcid != null }.mapNotNull { outcome.confirmedByPath[it.file.path] }
+            val receipt = InstantSaveReceipt(
+                account = account,
+                targetId = target.id,
+                confirmed = outcome.confirmedByPath,
+                folders = mapOf("" to virtualContainerId),
+            )
+            attemptId?.let { saveRecords.observeContainer(it, account, virtualContainerId) }
+            attemptId?.let { saveRecords.finishAttempt(it, receipt) }
+            saveRecords.add(name, ids.size, toSave.sumOf { it.file.size }, target.name, locateId = virtualContainerId,
+                id = attemptId, expectedAccount = saveAccount)
+            val ledgerSource = normalizedMagnet ?: findShareLink(input)
+            if (ledgerSource != null) {
+                driveRepo.sourceLedger.record(ledgerSource, toSave.filter { it.file.path in outcome.confirmedByPath }.map { it.file })
+            }
+            driveRepo.applyChange(dev.piko.shared.data.DriveChange.ContentsChanged(outcome.touchedFolders + target.id))
+            saveIssue = null
+            instantRetry = null
+            instantAttemptId = null
+            savedContainer = null
+            saveParent = null
+            return Result.success(InstantSaveOutcome.InstantSaved(ids, folder, isReference = true))
+        }
+        val account = requireNotNull(saveAccount)
+        val attemptId = instantAttemptId
+        if (!ref && attemptId != null) {
+            val persisted = InstantSaveExecutor.persistPendingContainerPlan(
+                driveRepo = driveRepo,
+                account = account,
+                attemptId = attemptId,
+                parentTarget = target,
+                containerName = name,
+                items = toSave,
+                names = naming.fileNames,
+                reusableIds = previewedIds,
+                ledgerSource = normalizedMagnet ?: findShareLink(input),
+            )
+            if (!persisted) {
+                val persistErr = kotlinx.io.IOException("Failed to persist durable instant-save container plan")
+                val receipt = InstantSaveReceipt(account, target.id, notAttempted = toSave.mapTo(HashSet()) { it.file.path })
+                errorMessage = dev.piko.shared.notice.PikoErrorMapper.failure(tr("保存", "Save", "保存", "저장", "儲存"), persistErr)
+                saveIssue = receipt
+                saveRecords.finishAttempt(attemptId, receipt)
+                return Result.failure(InstantSaveIncomplete(receipt, persistErr))
+            }
+        }
+        val (folderId, isFresh) = driveRepo.createOrClaimFolder(target.id, name).getOrElse { err ->
             PikoLog.w(TAG, "Failed to create destination folder in ${logFolder(target.id)} for instant save (items=${toSave.size})", err)
             val failureMessage = dev.piko.shared.notice.PikoErrorMapper.failure(tr("新建文件夹", "Create folder", "フォルダーを作成", "폴더 만들기", "新增資料夾"), err)
-            val receipt = InstantSaveReceipt(requireNotNull(saveAccount), target.id, notAttempted = toSave.mapTo(HashSet()) { it.file.path })
+            val receipt = InstantSaveReceipt(account, target.id, notAttempted = toSave.mapTo(HashSet()) { it.file.path })
             errorMessage = failureMessage
             saveIssue = receipt
             instantAttemptId?.let { saveRecords.finishAttempt(it, receipt) }
@@ -1107,9 +1220,8 @@ class InstantSheetState private constructor(
         }
         val folder = PikoPathBreadcrumb(folderId, name)
         savedContainer = folder
-        instantAttemptId?.let { saveRecords.observeContainer(it, requireNotNull(saveAccount), folderId) }
-        val ref = effectiveSaveAsReference
-        return instantSave(folder, toSave, naming, keepStructure = true, targetIsFreshFolder = true).map { ids ->
+        instantAttemptId?.let { saveRecords.observeContainer(it, account, folderId) }
+        return instantSave(folder, toSave, naming, keepStructure = true, targetIsFreshFolder = isFresh).map { ids ->
             saveRecords.add(name, ids.size, toSave.sumOf { it.file.size }, target.name, locateId = folderId,
                 id = instantAttemptId, expectedAccount = saveAccount)
             instantAttemptId = null
@@ -1371,10 +1483,16 @@ class InstantSheetState private constructor(
     ): Result<List<String>> {
         val account = requireNotNull(saveAccount)
         val attemptId = instantAttemptId
+        if (attemptId != null) {
+            saveRecords.tryClaimExecution(account, attemptId)
+        }
         val execution = try {
             InstantSaveExecutor(instantRepo, driveRepo, account).execute(
                 plan, submitted, targetIsFreshFolder, effectiveSaveAsReference, previewedIds.toMap(),
                 referenceSource(), normalizedMagnet ?: findShareLink(input), saveParent?.id,
+                attemptId = attemptId,
+                title = savedContainer?.name ?: plan.target.name,
+                containerName = savedContainer?.name,
                 onProgress = { done, total, status, detail ->
                     if (attemptId != null) {
                         saveRecords.updateAttemptProgress(
@@ -1392,6 +1510,10 @@ class InstantSheetState private constructor(
             instantAttemptId?.let { saveRecords.dismissRunningAttempt(it, account) }
             instantAttemptId = null
             throw cancelled
+        } finally {
+            if (attemptId != null) {
+                saveRecords.releaseExecution(account, attemptId)
+            }
         }
         val result = execution.response
         val receipt = execution.receipt

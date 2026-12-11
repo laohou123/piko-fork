@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -76,10 +78,12 @@ import dev.piko.shared.media.player.PlayerControlId
 import dev.piko.shared.media.player.PlaylistEntry
 import dev.piko.shared.media.player.SubtitleStylePrefs
 import dev.piko.shared.media.player.VideoCropRegion
+import dev.piko.shared.media.player.VideoZoom
 import dev.piko.ui.components.LocalPointerSource
 import dev.piko.ui.components.SheetAction
 import dev.piko.ui.components.isKeyboardModality
 import dev.piko.ui.platform.LocalFramelessWindow
+import dev.piko.ui.platform.windowDragArea
 import io.github.nihildigit.pikpak.FileStat
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -116,6 +120,11 @@ fun MobilePlayerControls(
     onSpeedChange: (Float) -> Unit,
     onAspectRatioChange: (PlayerAspectRatio) -> Unit,
     onCropRegionChange: (VideoCropRegion?) -> Unit = {},
+    isVideoZoomed: Boolean = false,
+    supportsVideoZoom: Boolean = false,
+    videoZoomUsesCroppedSurface: Boolean = false,
+    videoZoomProvider: () -> VideoZoom = { VideoZoom.Reset },
+    onVideoZoomChange: ((VideoZoom) -> Unit)? = null,
     onQualityChange: (String) -> Unit,
     onRetry: () -> Unit,
     onRestartFromBeginning: () -> Unit,
@@ -379,7 +388,8 @@ fun MobilePlayerControls(
     } else {
         loadingSpeedText
     }
-    val bottomBarVisible = (chromeVisible || seekPreviewMillis != null) && !modalOverlayOpen && !speedController.active
+    val showBarForSeek = seekPreviewMillis != null && layoutPrefs.gestures.showProgressBarOnSeek
+    val bottomBarVisible = (chromeVisible || showBarForSeek) && !modalOverlayOpen && !speedController.active
     val showCenterCluster = transportInCenter && chromeVisible && !ui.isBoosting && errorMessage == null
     val centerUnblocked = errorMessage == null && !modalOverlayOpen &&
         activeSeekGesture == null && activeEpisodeSwipe == null && !speedController.active
@@ -566,6 +576,13 @@ fun MobilePlayerControls(
                     ui.interacted()
                 },
                 seekTapActive = { ui.doubleTapVisible && ui.tapSeekRound && pointerSource.isTouchLike },
+                supportsVideoZoom = supportsVideoZoom && onVideoZoomChange != null,
+                videoZoomUsesCroppedSurface = videoZoomUsesCroppedSurface,
+                videoZoomProvider = videoZoomProvider,
+                onVideoZoomChange = onVideoZoomChange,
+                videoAspect = videoAspect,
+                aspectRatio = aspectRatio,
+                cropRegion = cropRegion,
                 modifier = Modifier.pointerInput(ui.isLocked, modalOverlayOpen, speedController) {
                     if (ui.isLocked || modalOverlayOpen) return@pointerInput
                     awaitPointerEventScope {
@@ -585,9 +602,10 @@ fun MobilePlayerControls(
             val isSeeking = ui.isScrubbing || seekPreviewMillis != null
             PlayerBottomStack(controlsVisible = bottomBarVisible, isLandscape = isLandscape) {
                 snackbarHost()
+                val speedOverlayActive = speedController.active || ui.isBoosting
                 if (resumedFromMillis != null) {
                     ResumeTipCapsule(
-                        visible = ui.showResumeTip && !ui.isLocked && !modalOverlayOpen && !isSeeking,
+                        visible = ui.showResumeTip && !ui.isLocked && !modalOverlayOpen && !isSeeking && !speedOverlayActive,
                         resumedPositionMillis = resumedFromMillis,
                         onRestart = {
                             onRestartFromBeginning()
@@ -599,14 +617,18 @@ fun MobilePlayerControls(
                 FullscreenPromptButton(
                     visible = layoutPrefs.showPortraitFullscreenPrompt && !isFullscreen && !ui.isLocked &&
                         !isLandscape && isLandscapeVideo == true &&
-                        errorMessage == null && !modalOverlayOpen && !isSeeking,
+                        errorMessage == null && !modalOverlayOpen && !isSeeking && !speedOverlayActive,
                     onClick = onToggleFullscreen,
                 )
-                RestoreCropPromptButton(
-                    visible = chromeVisible && !isSeeking && aspectRatio == PlayerAspectRatio.RegionCrop && errorMessage == null,
+                RestoreViewPromptButton(
+                    // 与其它底栏控件同一套显隐门控，避免常驻底部遮挡字幕
+                    visible = chromeVisible && !isSeeking && !speedOverlayActive &&
+                        errorMessage == null &&
+                        (isVideoZoomed || aspectRatio == PlayerAspectRatio.RegionCrop),
                     onClick = {
                         ui.interacted()
-                        onCropRegionChange(null)
+                        if (isVideoZoomed) onVideoZoomChange?.invoke(VideoZoom.Reset)
+                        if (aspectRatio == PlayerAspectRatio.RegionCrop) onCropRegionChange(null)
                     },
                 )
             }
@@ -758,6 +780,18 @@ fun MobilePlayerControls(
                 dragAreaEnabled = chromeVisible,
             )
 
+            // 控件栏收起时，桌面非全屏且无模态遮挡或锁屏状态下在窗口最上沿保留一条与系统标题栏等高的隐形拖动条，
+            // 无需先晃动鼠标唤出顶栏即可直接按住顶边移动窗口。
+            val hiddenTopDragEnabled = !chromeVisible && !isFullscreen && !ui.isLocked &&
+                !modalOverlayOpen && !speedController.active
+            Box(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(32.dp)
+                    .windowDragArea(enabled = hiddenTopDragEnabled),
+            )
+
             AnimatedVisibility(
                 visible = chromeVisible,
                 enter = fadeIn(motion.defaultEffectsSpec()),
@@ -833,6 +867,15 @@ fun MobilePlayerControls(
                 direction = activeEpisodeSwipe?.direction ?: 0,
                 armed = activeEpisodeSwipe?.armed == true,
                 available = if ((activeEpisodeSwipe?.direction ?: 1) > 0) hasNext else hasPrevious,
+                showBackground = showIndicatorBackground,
+                modifier = Modifier
+                    .align(hudAlignment)
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .then(hudVerticalPadding),
+            )
+
+            PlayerZoomHud(
+                zoom = if (modalOverlayOpen) null else (ui.activeGesture as? PlayerGesture.Zoom)?.zoom,
                 showBackground = showIndicatorBackground,
                 modifier = Modifier
                     .align(hudAlignment)
@@ -976,18 +1019,35 @@ fun MobilePlayerControls(
             if (activeAiCue != null) displayedAiCue = activeAiCue
             val density = LocalDensity.current
             var aiCueHeightPx by remember { mutableIntStateOf(0) }
+            val (videoTopPx, videoHeightPx) = remember(viewportSize, videoAspect, aspectRatio) {
+                val vw = viewportSize.width
+                val vh = viewportSize.height
+                if (vw <= 0 || vh <= 0) {
+                    0 to 720
+                } else {
+                    val effectiveAspect = videoAspect?.takeIf { it > 0.1f }
+                    val fitHeight = if (effectiveAspect != null && aspectRatio == PlayerAspectRatio.Fit) {
+                        minOf(vh, (vw / effectiveAspect).roundToInt()).coerceAtLeast(1)
+                    } else {
+                        vh
+                    }
+                    ((vh - fitHeight) / 2) to fitHeight
+                }
+            }
             val aiFontSp = with(density) {
-                val hPx = viewportSize.height.takeIf { it > 0 } ?: 720
-                val fontPx = (effectiveSubtitleStyle.fontSize / 720f * hPx * 0.68f)
-                    .coerceIn(13.dp.toPx(), 52.dp.toPx())
+                val fontPx = (effectiveSubtitleStyle.fontSize / 720f * videoHeightPx * 0.68f)
+                    .coerceIn(13.dp.toPx(), 42.dp.toPx())
                 fontPx.toSp()
             }
             val aiCueOffsetY = with(density) {
-                val hPx = viewportSize.height.takeIf { it > 0 } ?: return@with 0
-                val topMarginPx = 24.dp.roundToPx()
-                val bottomMarginPx = (if (bottomBarVisible) 88.dp else 28.dp).roundToPx()
-                val travelPx = (hPx - aiCueHeightPx - topMarginPx - bottomMarginPx).coerceAtLeast(0)
-                topMarginPx + (travelPx * (effectiveSubtitleStyle.position / 100f)).roundToInt()
+                val vh = viewportSize.height.takeIf { it > 0 } ?: return@with 0
+                val videoBottomPx = videoTopPx + videoHeightPx
+                val marginPx = (if (videoHeightPx < vh) 8.dp else 20.dp).roundToPx()
+                val topBoundPx = (videoTopPx + marginPx).coerceAtLeast(24.dp.roundToPx())
+                val chromeBottomLimitPx = if (bottomBarVisible) vh - 88.dp.roundToPx() else vh - 24.dp.roundToPx()
+                val bottomBoundPx = minOf(videoBottomPx - marginPx, chromeBottomLimitPx)
+                val travelPx = (bottomBoundPx - topBoundPx - aiCueHeightPx).coerceAtLeast(0)
+                topBoundPx + (travelPx * (effectiveSubtitleStyle.position / 100f)).roundToInt()
             }
             AnimatedVisibility(
                 visible = activeAiCue != null,

@@ -44,6 +44,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.graphics.ImageBitmap
@@ -59,8 +60,10 @@ import dev.piko.desktop.motion.SystemReducedMotion
 import dev.piko.ui.theme.PikoMotionScale
 import androidx.compose.ui.window.Tray
 import dev.piko.desktop.ui.clips.ClipFeedWindow
+import dev.piko.desktop.ui.player.PlayerWindowSlot
 import dev.piko.desktop.ui.player.VideoPlayerWindow
 import dev.piko.desktop.ui.player.MpvLogBridge
+import dev.piko.desktop.ui.player.openPlayerRequest
 import dev.piko.desktop.ui.viewer.ImageViewerWindow
 import dev.piko.desktop.update.DesktopAppUpdater
 import dev.piko.desktop.update.WindowsInstaller
@@ -153,12 +156,14 @@ fun main(args: Array<String>) {
     PikoLocale.bindSystemLocale(Locale.getDefault().toLanguageTag())
     dev.piko.shared.media.player.SubtitleEncoding.install(dev.piko.shared.media.player.JvmSubtitleTextTranscoder)
     dev.piko.shared.media.reader.DocumentTextDecoder.install(dev.piko.shared.media.reader.JvmDocumentCharsetDecoder)
-    // 最先做：之后任何一处碰到 JNA / SQLite JDBC 都会让它们按当时的属性初始化
+    if (isMacOs) {
+        dev.piko.shared.media.cache.PlatformFileClone.tryClone = { src, dst ->
+            MacOs.mapCloneErrno(MacOs.tryCloneFile(src, dst))
+        }
+    }
+    // 最先做：之后任何一处碰到 JNA / sqlite-bundled 都会让它们按当时的属性初始化
     useBundledJnaDispatch()
     useBundledSqlite()
-    val sqliteNativesDir = PikoHome.root.resolve("cache/natives").toFile()
-    sqliteNativesDir.mkdirs()
-    System.setProperty("org.sqlite.tmpdir", sqliteNativesDir.absolutePath)
     // 走系统代理：JVM 默认只认 http.proxyHost 一类属性，不看 Windows 与 macOS 设置里的代理，
     // 在系统里开了代理（例如代理软件的「系统代理」模式）也照样直连。这个属性在 ProxySelector
     // 首次初始化时读取，所以放在一切网络请求之前。Android 不用设，系统会把网络的代理同步给进程
@@ -282,7 +287,7 @@ fun main(args: Array<String>) {
                 ?.use { BitmapPainter(loadImageBitmap(it)) }
         }
         val appearance by appearanceFlow.collectAsState(initialAppearance)
-        val players = remember { mutableStateListOf<VideoPlayerRequest>() }
+        val players = remember { mutableStateListOf<PlayerWindowSlot>() }
         val imageViewers = remember { mutableStateListOf<ImageViewerRequest>() }
         // 信息流从网盘页弹出，只开一个窗口；已开着时再弹一次是把它调到前台。开着的这段时间应用内的侧栏收起，
         // 收回时再出现；关窗是关掉信息流，见 ClipFeedLinks
@@ -297,7 +302,13 @@ fun main(args: Array<String>) {
         }
         val videoPlayer = remember {
             VideoPlayerHost.Detached(
-                open = { players += it },
+                open = { request ->
+                    openPlayerRequest(
+                        slots = players,
+                        request = request,
+                        replaceExisting = platform.replacePlayerWindow.enabled.value,
+                    )
+                },
                 openClipFeed = {
                     clipFeed = it
                     clipFeedRaises++
@@ -485,7 +496,7 @@ fun main(args: Array<String>) {
                     bringToFront(window)
                 }
             }
-            // 标题栏在 PikoApp 之外，主题要自己再套一层；PikoTheme 读平台字体，平台也要先提供
+            // 标题栏与 PikoApp 共用外层单份 PikoTheme（避免重复 animateColorScheme 与双层 Surface）；PikoTheme 读平台字体，平台须先提供
             CompositionLocalProvider(
                 LocalPikoPlatform provides platform,
                 LocalWindowVisible provides mainWindowVisible,
@@ -520,6 +531,7 @@ fun main(args: Array<String>) {
                                 platform = platform,
                                 appearance = appearance,
                                 videoPlayer = videoPlayer,
+                                provideTheme = false,
                             )
                         }
                         if (askCloseBehavior) {
@@ -679,17 +691,19 @@ fun main(args: Array<String>) {
             )
         }
 
-        // 每个播放请求一个独立窗口，可以边播边浏览网盘
-        if (mpvReady) players.forEach { request ->
-            key(request) {
+        // 默认每个播放请求新建独立窗口；开启「打开新视频时覆盖已有播放窗口」后复用已有窗口并置前
+        if (mpvReady) players.forEach { slot ->
+            key(slot) {
                 VideoPlayerWindow(
-                    request = request,
+                    request = slot.request,
+                    requestGeneration = slot.requestGeneration,
                     services = services,
                     platform = platform,
                     settings = settings,
                     appearance = appearance,
                     icon = appIcon,
-                    onClose = { players.remove(request) },
+                    onClose = { players.remove(slot) },
+                    raise = slot.raise,
                 )
             }
         }
@@ -767,14 +781,26 @@ private fun ApplicationScope.BackgroundSystemTray(
             tooltip to canPauseAll
         }
     }
-    val (trayTooltip, canPauseAll) = traySummary
+    val (rawTooltip, canPauseAll) = traySummary
+    // 节流托盘提示文案更新（至少间隔 2 秒，启停切换立即刷新），避免 macOS 每帧跨 EDT -> AppKit 调 CTrayIcon.setToolTip。
+    var trayTooltip by remember { mutableStateOf(rawTooltip) }
+    LaunchedEffect(Unit) {
+        var lastAppliedNanos = 0L
+        var lastActive = hasActiveTransfersState.value
+        snapshotFlow { traySummary.first to hasActiveTransfersState.value }.collect { (candidate, active) ->
+            val now = System.nanoTime()
+            val immediate = active != lastActive || candidate == "Piko" || trayTooltip == "Piko"
+            if (candidate != trayTooltip && (immediate || now - lastAppliedNanos >= 2_000_000_000L)) {
+                trayTooltip = candidate
+                lastAppliedNanos = now
+                lastActive = active
+            }
+        }
+    }
     val showLabel = tr("显示 Piko", "Show Piko", "Pikoを表示", "Piko 표시", "顯示 Piko")
     val transfersLabel = tr("打开任务页", "Open tasks", "タスクを開く", "작업 열기", "開啟任務頁")
-    val pauseAllLabel = if (canPauseAll) {
-        tr("全部暂停", "Pause all", "すべて一時停止", "모두 일시 중지", "全部暫停")
-    } else {
-        null
-    }
+    val pauseAllText = tr("全部暂停", "Pause all", "すべて一時停止", "모두 일시 중지", "全部暫停")
+    val pauseAllLabel = if (canPauseAll) pauseAllText else null
     val quitLabel = tr("立即退出", "Quit now", "今すぐ終了", "지금 종료", "立即結束")
     val pauseAllFromTray = remember(services) {
         {
@@ -805,9 +831,8 @@ private fun ApplicationScope.BackgroundSystemTray(
             menu = {
                 Item(showLabel, onClick = onShow)
                 Item(transfersLabel, onClick = onOpenTransfers)
-                if (pauseAllLabel != null) {
-                    Item(pauseAllLabel, onClick = pauseAllFromTray)
-                }
+                // 保持菜单项结构静态并通过 enabled 控制可用性，避免状态切换时在 macOS 反复重建 CMenuItem。
+                Item(pauseAllText, enabled = canPauseAll, onClick = pauseAllFromTray)
                 Item(quitLabel, onClick = onQuit)
             },
         )
@@ -865,7 +890,10 @@ private fun backgroundTooltip(downloads: Collection<DownloadTask>, uploads: Coll
 private fun transferSummary(verb: String, count: Int, doneBytes: Long, totalBytes: Long): String? = when {
     count == 0 -> null
     totalBytes <= 0 -> tr("正在${verb} $count 个文件", "$verb ${enCount(count, "file", "files")}", "$count ファイルを${verb}中", "파일 ${count}개 $verb 중", "正在${verb} $count 個檔案")
-    else -> tr("正在${verb} $count 个文件，${doneBytes * 100 / totalBytes}%", "$verb ${enCount(count, "file", "files")}, ${doneBytes * 100 / totalBytes}%", "$count ファイルを${verb}中、${doneBytes * 100 / totalBytes}%", "파일 ${count}개 $verb 중, ${doneBytes * 100 / totalBytes}%", "正在${verb} $count 個檔案，${doneBytes * 100 / totalBytes}%")
+    else -> {
+        val bucketedPercent = ((doneBytes * 100 / totalBytes).toInt().coerceIn(0, 100) / 5) * 5
+        tr("正在${verb} $count 个文件，$bucketedPercent%", "$verb ${enCount(count, "file", "files")}, $bucketedPercent%", "$count ファイルを${verb}中、$bucketedPercent%", "파일 ${count}개 $verb 중, $bucketedPercent%", "正在${verb} $count 個檔案，$bucketedPercent%")
+    }
 }
 
 /**
@@ -883,7 +911,8 @@ internal fun bringToFront(window: java.awt.Frame) {
 private fun createServices(settings: DesktopSettingsStore, preferences: DesktopPikoPreferences): PikoServices {
     // 进程级作用域，与 Android 的 appScope 对应：下载与会话刷新不随某个窗口的组合结束
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    val desktopTransportBudget = (Runtime.getRuntime().maxMemory() / 8L).coerceAtMost(512L * 1024 * 1024)
+    val desktopTransportBudget = (Runtime.getRuntime().maxMemory() / 8L)
+        .coerceIn(64L * 1024 * 1024, 192L * 1024 * 1024)
     val clientManager = PikoClientManager(
         sessionStore = desktopSessionStore(),
         scope = appScope,
@@ -956,6 +985,7 @@ private fun createServices(settings: DesktopSettingsStore, preferences: DesktopP
         localFileAccess = { changed -> DesktopLocalFileAccess(appScope, changed) },
         cacheStore = cacheStore,
         treeDatabaseFactory = dev.piko.shared.data.DesktopPikoTreeDatabaseFactory(),
+        durableDatabaseFactory = dev.piko.shared.data.DesktopPikoTreeDatabaseFactory(PikoHome.root.resolve("work").toFile()),
         storyboardCache = storyboardCache,
         cacheManager = cacheManager,
         syncCipher = JvmSyncCipher(),

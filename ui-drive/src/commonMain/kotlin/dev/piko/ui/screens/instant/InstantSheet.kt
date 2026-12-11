@@ -1,11 +1,13 @@
 package dev.piko.ui.screens.instant
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,19 +15,26 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BookmarkAdded
+import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.CloseFullscreen
 import androidx.compose.material.icons.outlined.HourglassTop
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalToggleButton
+import androidx.compose.material3.FilledTonalToggleButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -42,6 +51,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.backhandler.BackHandler
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -61,8 +71,11 @@ import dev.piko.data.repository.PathBreadcrumb
 import dev.piko.shared.i18n.enCount
 import dev.piko.shared.i18n.tr
 import dev.piko.shared.state.InstantSheetState
+import dev.piko.shared.state.ShareTreeBrowser
 import dev.piko.shared.state.VaultArchiveOptions
 import dev.piko.ui.LocalPikoServices
+import dev.piko.ui.LocalRootSnackbar
+import dev.piko.ui.components.CompactProgressIndicator
 import dev.piko.ui.components.FileNameField
 import dev.piko.ui.components.FolderPickerDialog
 import dev.piko.ui.components.TooltipIconButton
@@ -70,6 +83,8 @@ import dev.piko.ui.i18n.stringResource
 import dev.piko.ui.platform.LocalPikoPlatform
 import dev.piko.ui.resources.*
 import dev.piko.ui.screens.drive.VaultRiskWarningDialog
+import dev.piko.ui.theme.LocalAppearance
+import dev.piko.ui.theme.isEInk
 import dev.piko.ui.theme.tabular
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.merge
@@ -563,6 +578,10 @@ internal fun ColumnScope.ResolutionSection(
         }
     }
 
+    state.shareTree?.let { browser ->
+        ShareFollowBar(browser = browser)
+    }
+
     // 列表占去面板剩下的高度，不再定死 320dp：长资源的上半部分有文件夹名、计数与芯片，
     // 定高时列表里只看得到两三行。fill = false 让短列表照常收缩
     state.shareTree?.takeIf { it.isLazyMode }?.let { browser ->
@@ -577,6 +596,83 @@ internal fun ColumnScope.ResolutionSection(
     Column(modifier = Modifier.weight(1f, fill = false)) {
         SelectionHeader(state, isMaximized = false, onToggleMaximized = onMaximizeTree)
         FileTreeList(state, onDownloaded = onDownloaded, modifier = Modifier.weight(1f, fill = false), retainedListState = fileListState)
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun ShareFollowBar(browser: ShareTreeBrowser) {
+    val newCount = browser.newIds.size
+    if (browser.forbidFollow && newCount == 0) return
+    val snackbarHostState = LocalRootSnackbar.current
+    val scope = rememberCoroutineScope()
+    val isEInk = LocalAppearance.current.isEInk
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (newCount > 0) {
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = if (isEInk) Color.White else MaterialTheme.colorScheme.tertiaryContainer,
+                contentColor = if (isEInk) Color.Black else MaterialTheme.colorScheme.onTertiaryContainer,
+                border = if (isEInk) BorderStroke(1.dp, Color.Black) else null,
+            ) {
+                Text(
+                    text = tr(
+                        "有 $newCount 项新增内容",
+                        "${enCount(newCount, "new item", "new items")}",
+                        "$newCount 件の新着項目",
+                        "새 항목 ${newCount}개",
+                        "有 $newCount 項新增內容",
+                    ),
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+        }
+        Spacer(Modifier.weight(1f))
+        if (!browser.forbidFollow) {
+            FilledTonalToggleButton(
+                checked = browser.isFollowed,
+                onCheckedChange = {
+                    browser.toggleFollow { message ->
+                        scope.launch { snackbarHostState.showSnackbar(message, withDismissAction = true) }
+                    }
+                },
+                enabled = !browser.isFollowBusy,
+                colors = if (isEInk) {
+                    FilledTonalToggleButtonDefaults.colors(
+                        containerColor = Color.White,
+                        contentColor = Color.Black,
+                        checkedContainerColor = Color.Black,
+                        checkedContentColor = Color.White,
+                    )
+                } else {
+                    FilledTonalToggleButtonDefaults.colors()
+                },
+                border = if (isEInk) BorderStroke(1.dp, Color.Black) else null,
+            ) {
+                if (browser.isFollowBusy) {
+                    CompactProgressIndicator(size = 16.dp)
+                } else {
+                    Icon(
+                        imageVector = if (browser.isFollowed) Icons.Filled.BookmarkAdded else Icons.Outlined.BookmarkAdd,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (browser.isFollowed) {
+                        tr("已关注", "Following", "フォロー中", "팔로우 중", "已關注")
+                    } else {
+                        tr("关注", "Follow", "フォロー", "팔로우", "關注")
+                    },
+                )
+            }
+        }
     }
 }
 

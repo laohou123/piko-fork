@@ -471,12 +471,16 @@ class AiSubtitleController(
     fun enable(language: String = _uiState.value.language) {
         if (decoder == null) return
         userManuallyPaused = false
+        val languageChanged = language != _uiState.value.language
         _uiState.update {
             it.copy(
                 on = true,
                 language = language,
                 errorMessage = null,
             )
+        }
+        if (languageChanged) {
+            onPersistLanguage?.let { persist -> scope.launch { persist(language) } }
         }
         acquirePlaybackHoldIfPlaying(positionMillisProvider().coerceAtLeast(0L))
         restartRelay(keepAudioContext = false)
@@ -585,7 +589,8 @@ class AiSubtitleController(
             existing
         }
         if (ctx != null) {
-            scope.launch(Dispatchers.IO) { ctx.close() }
+            // Independent scope so closing the player and cancelling its UI scope does not cancel decoder teardown.
+            CoroutineScope(Dispatchers.IO).launch { ctx.close() }
         }
     }
 
@@ -775,10 +780,12 @@ class AiSubtitleController(
                         }
                     }
                 }
+                PikoLog.i(AI_SUB_LOG_TAG, "AI subtitle receiveJob ended: wsClosed=${activeWs.isClosed}, loggedCueCount=$loggedCueCount")
             }
 
             val clock = TimeSource.Monotonic
-            var lastPlayPosMs = currentPlayPos
+            // seekTo 可能耗时数秒，必须以 seek 完成后的实时播放头作为基线，避免把 seek 期间的自然播放误判为新一轮用户拖动导致无限重 seek
+            var lastPlayPosMs = positionMillisProvider().coerceAtLeast(0L)
             var lastWallSend = clock.markNow()
             var lastSentPosMs = -1L
             var relayPausedForUser = false
@@ -839,6 +846,7 @@ class AiSubtitleController(
                     activeWs.sendControl(AiSubtitleControl.SEEK)
                     ctx.pcmReader.seekTo(committedSeekMs)
                     ctx.resetForSeek(committedSeekMs)
+                    lastPlayPosMs = positionMillisProvider().coerceAtLeast(0L)
                     lastSentPosMs = -1L
                     lastWallSend = clock.markNow()
                     continue
@@ -896,6 +904,7 @@ class AiSubtitleController(
                     if (holdActive) releasePlaybackHold()
                     if (!sentFinalize) {
                         sentFinalize = true
+                        PikoLog.i(AI_SUB_LOG_TAG, "AI subtitle hit EOF & sending FINALIZE: scannedUntilMs=${ctx.scannedUntilMs}, playPosMs=$playPosMs, loggedFirstAudio=$loggedFirstAudio")
                         activeWs.sendControl(AiSubtitleControl.FINALIZE)
                     }
                     delay(200L)
@@ -1100,6 +1109,8 @@ class AiSubtitleController(
             return null
         }
 
+        val vad = vadFactory?.invoke()
+        PikoLog.i(AI_SUB_LOG_TAG, "ensureAudioContext ready: fileId=$fileId, chosenMediaId=$chosenMediaId, streamOrdinal=$streamOrdinal, vadLoaded=${vad != null}")
         val created = AudioContext(
             fileId = fileId,
             audioStreamIndex = streamOrdinal,
@@ -1108,7 +1119,7 @@ class AiSubtitleController(
             nodeUrl = node.url,
             randomSource = randomSource,
             pcmReader = pcmReader,
-            vadGate = SileroVadGate(vadFactory?.invoke()),
+            vadGate = SileroVadGate(vad),
         )
         withPikoLock(contextLock) { audioContext = created }
         return created

@@ -1,12 +1,26 @@
 package dev.piko.desktop
 
 import dev.piko.shared.log.PikoLog
+import dev.piko.shared.media.cache.FileCloneOutcome
 import java.awt.Desktop
 import java.awt.Taskbar
 import java.awt.Window
 import java.awt.desktop.AppReopenedListener
 import java.io.File
+import java.io.IOException
+import java.lang.foreign.Arena
+import java.lang.foreign.FunctionDescriptor
+import java.lang.foreign.Linker
+import java.lang.foreign.MemoryLayout
+import java.lang.foreign.StructLayout
+import java.lang.foreign.ValueLayout.ADDRESS
+import java.lang.foreign.ValueLayout.JAVA_INT
+import java.lang.invoke.MethodHandle
+import java.lang.invoke.VarHandle
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.swing.RootPaneContainer
 
 internal val isMacOs: Boolean = System.getProperty("os.name").startsWith("Mac")
@@ -93,13 +107,102 @@ internal object MacOs {
         rootPane.putClientProperty("apple.awt.windowAppearance", if (dark) "NSAppearanceNameDarkAqua" else "NSAppearanceNameAqua")
     }
 
+    private const val CLONE_NOFOLLOW = 1
+    private const val MACOS_EXDEV = 18
+    private const val MACOS_EINVAL = 22
+    private const val MACOS_ENOTSUP = 45
+    private const val MACOS_EOPNOTSUPP = 102
+
+    internal fun mapCloneErrno(rc: Int): FileCloneOutcome = when (rc) {
+        0 -> FileCloneOutcome.Cloned
+        MACOS_EXDEV, MACOS_ENOTSUP, MACOS_EOPNOTSUPP, MACOS_EINVAL -> FileCloneOutcome.Unsupported
+        else -> throw IOException("APFS clonefile failed (errno=$rc)")
+    }
+
+    private const val DOCK_UNSET = Int.MIN_VALUE
+
+    // Dock 进度通过 AWT Taskbar 同步派发至 AppKit 主线程，放到后台单线程合并最新进度执行以防队列堆积或阻塞 Swing EDT。
+    private val dockProgressExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "Piko-MacDock").apply { isDaemon = true }
+    }
+    private val pendingDockPercent = AtomicInteger(DOCK_UNSET)
+    private val dockUpdateScheduled = AtomicBoolean(false)
+    @Volatile
+    private var lastAppliedDockPercent = DOCK_UNSET
+
+    private val capturedStateLayout: StructLayout by lazy { Linker.Option.captureStateLayout() }
+    private val errnoHandle: VarHandle by lazy {
+        capturedStateLayout.varHandle(MemoryLayout.PathElement.groupElement("errno"))
+    }
+    private val cloneFileHandle: MethodHandle? by lazy {
+        if (!isMacOs) return@lazy null
+        runCatching {
+            val linker = Linker.nativeLinker()
+            val symbol = linker.defaultLookup().find("clonefile").orElse(null) ?: return@runCatching null
+            linker.downcallHandle(
+                symbol,
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT),
+                Linker.Option.captureCallState("errno"),
+            )
+        }.onFailure { PikoLog.w(TAG, "Failed to bind macOS clonefile via FFM", it) }
+            .getOrNull()
+    }
+
+    /**
+     * 通过 macOS APFS `clonefile(src, dst, CLONE_NOFOLLOW)` 执行非破坏性写时复制克隆。
+     * 返回 `0` 表示克隆成功；失败时返回 POSIX `errno`（如 `EXDEV=18`、`ENOTSUP=45` 可透明回退拷贝，
+     * `ENOSPC=28`、`EACCES=13` 由调用方直接上报存储错误）。
+     */
+    fun tryCloneFile(src: String, dst: String): Int {
+        if (!isMacOs) return MACOS_ENOTSUP
+        val handle = cloneFileHandle ?: return MACOS_ENOTSUP
+        return runCatching {
+            Arena.ofConfined().use { arena ->
+                val state = arena.allocate(capturedStateLayout)
+                val srcSeg = arena.allocateFrom(src)
+                val dstSeg = arena.allocateFrom(dst)
+                val rc = handle.invokeExact(state, srcSeg, dstSeg, CLONE_NOFOLLOW) as Int
+                if (rc == 0) {
+                    0
+                } else {
+                    (errnoHandle.get(state, 0L) as Int).takeIf { it > 0 } ?: MACOS_ENOTSUP
+                }
+            }
+        }.onFailure { PikoLog.w(TAG, "FFM clonefile invocation failed", it) }
+            .getOrDefault(MACOS_ENOTSUP)
+    }
+
     /** Dock 图标上的进度条。[percent] 为 null 时隐藏；Dock 没有不确定进度的样式。 */
     fun setDockProgress(percent: Int?) {
-        runCatching {
-            if (!Taskbar.isTaskbarSupported()) return
-            val taskbar = Taskbar.getTaskbar()
-            if (!taskbar.isSupported(Taskbar.Feature.PROGRESS_VALUE)) return
-            taskbar.setProgressValue(percent ?: -1)
+        if (!isMacOs) return
+        val target = percent?.coerceIn(0, 100) ?: -1
+        pendingDockPercent.set(target)
+        scheduleDockDrain()
+    }
+
+    private fun scheduleDockDrain() {
+        if (!dockUpdateScheduled.compareAndSet(false, true)) return
+        dockProgressExecutor.execute {
+            try {
+                while (true) {
+                    val next = pendingDockPercent.getAndSet(DOCK_UNSET)
+                    if (next == DOCK_UNSET) break
+                    if (next == lastAppliedDockPercent) continue
+                    lastAppliedDockPercent = next
+                    runCatching {
+                        if (!Taskbar.isTaskbarSupported()) return@runCatching
+                        val taskbar = Taskbar.getTaskbar()
+                        if (!taskbar.isSupported(Taskbar.Feature.PROGRESS_VALUE)) return@runCatching
+                        taskbar.setProgressValue(next)
+                    }
+                }
+            } finally {
+                dockUpdateScheduled.set(false)
+                val raced = pendingDockPercent.get()
+                if (raced != DOCK_UNSET && raced != lastAppliedDockPercent) {
+                    scheduleDockDrain()
+                }
+            }
         }
     }
 

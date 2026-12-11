@@ -18,10 +18,13 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,6 +44,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -52,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import dev.piko.ui.platform.LocalPikoPlatform
 import dev.piko.ui.theme.PikoTheme
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
@@ -123,12 +128,13 @@ class MainActivity : ComponentActivity() {
         val appearanceFlow = app.sessionManager.appearanceFlow(app.platform.supportsDynamicColor)
         // 从预加载的无锁偏好快照同步构造初始外观，既避免主线程 runBlocking 又避免首帧闪回默认主题
         val initialSnapshot = app.sessionManager.currentSnapshot
+        val legacyEink = initialSnapshot.themeSeed.equals(SeedTheme.EINK.name, ignoreCase = true)
         val initialAppearance = Appearance(
             mode = ThemeMode.entries.find { it.name.equals(initialSnapshot.themeMode, ignoreCase = true) } ?: ThemeMode.SYSTEM,
             seed = SeedTheme.colorEntries.find { it.name == initialSnapshot.themeSeed },
             dynamicColorAvailable = app.platform.supportsDynamicColor,
             pureBlack = initialSnapshot.pureBlack,
-            einkMode = initialSnapshot.einkMode,
+            einkMode = initialSnapshot.einkMode || legacyEink,
             motionPreference = initialSnapshot.motionPreference,
         )
         // 播放器仍在 app 模块，以应用内覆盖层的方式交给共享主界面
@@ -144,6 +150,7 @@ class MainActivity : ComponentActivity() {
 
         // 设置里的「减少动画」经这一份缩放生效，见 PikoMotionScale
         installMotionScale(app.platform.motionScale, lifecycle)
+        app.platform.appSecurity.applyWindowSecurity(this)
         setContent {
             val appearance by appearanceFlow.collectAsStateWithLifecycle(initialAppearance)
             val darkTheme = appearance.isDark()
@@ -152,11 +159,12 @@ class MainActivity : ComponentActivity() {
             val appLockEnabled by appSecurity.appLockEnabled.collectAsStateWithLifecycle()
             val isLocked by appSecurity.locked.collectAsStateWithLifecycle()
             // 系统栏图标的深浅默认看系统的夜间模式。应用强制浅色而系统是深色时，状态栏会是
-            // 浅色图标压在浅色背景上，所以改为按应用实际的深浅判断。导航栏遮罩沿用库的默认值
-            DisposableEffect(darkTheme) {
+            // 浅色图标压在浅色背景上，所以改为按应用实际的深浅判断。纯黑 OLED 模式下导航栏遮罩同步使用纯黑底
+            val darkNavScrim = if (appearance.pureBlack) NavBarPureBlackScrim else NavBarDarkScrim
+            DisposableEffect(darkTheme, darkNavScrim) {
                 enableEdgeToEdge(
                     statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { darkTheme },
-                    navigationBarStyle = SystemBarStyle.auto(NavBarLightScrim, NavBarDarkScrim) { darkTheme },
+                    navigationBarStyle = SystemBarStyle.auto(NavBarLightScrim, darkNavScrim) { darkTheme },
                 )
                 onDispose {}
             }
@@ -171,23 +179,29 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            if (isLocked) {
-                PikoTheme(appearance = appearance) {
-                    AppLockOverlay(
-                        activity = this@MainActivity,
-                        appSecurity = appSecurity,
+            Box(Modifier.fillMaxSize()) {
+                // Unmount PikoApp while locked so independent Compose Dialog/ModalBottomSheet windows
+                // cannot stay visible or interactive above AppLockOverlay; workspace state lives in services.
+                if (!isLocked) {
+                    PikoApp(
+                        onLanguageChanged = ::applyLanguage,
+                        services = app.services,
+                        platform = app.platform,
+                        appearance = appearance,
+                        videoPlayer = videoPlayer,
                     )
+                    AskForNotificationsOnFirstWork(app.services)
+                    if (isHeightCompact()) HideStatusBarWhileShort()
+                } else {
+                    CompositionLocalProvider(LocalPikoPlatform provides app.platform) {
+                        PikoTheme(appearance = appearance) {
+                            AppLockOverlay(
+                                activity = this@MainActivity,
+                                appSecurity = appSecurity,
+                            )
+                        }
+                    }
                 }
-            } else {
-                PikoApp(
-                    onLanguageChanged = ::applyLanguage,
-                    services = app.services,
-                    platform = app.platform,
-                    appearance = appearance,
-                    videoPlayer = videoPlayer,
-                )
-                AskForNotificationsOnFirstWork(app.services)
-                if (isHeightCompact()) HideStatusBarWhileShort()
             }
         }
     }
@@ -399,6 +413,11 @@ private fun AppLockOverlay(
 
     fun requestUnlock() {
         errorText = null
+        if (!appSecurity.canUseDeviceLock()) {
+            // 设备锁屏密码已被用户在系统设置中关闭，自动停用应用锁避免永久锁死（覆盖 API 30+ BiometricPrompt 异步报错路径）
+            appSecurity.setAppLockEnabled(false)
+            return
+        }
         val handled = appSecurity.promptBiometricUnlock(
             activity = activity,
             onSuccess = { errorText = null },
@@ -432,8 +451,15 @@ private fun AppLockOverlay(
         requestUnlock()
     }
 
+    BackHandler(enabled = true) {}
+
     Surface(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {},
         color = MaterialTheme.colorScheme.background,
     ) {
         Column(
@@ -526,3 +552,4 @@ internal const val EXTRA_OPEN_TRANSFERS = "dev.piko.extra.OPEN_TRANSFERS"
 // 与 androidx.activity 的 DefaultLightScrim、DefaultDarkScrim 相同，那两个是 internal
 private val NavBarLightScrim = Color.argb(0xe6, 0xFF, 0xFF, 0xFF)
 private val NavBarDarkScrim = Color.argb(0x80, 0x1b, 0x1b, 0x1b)
+private val NavBarPureBlackScrim = Color.argb(0x80, 0x00, 0x00, 0x00)

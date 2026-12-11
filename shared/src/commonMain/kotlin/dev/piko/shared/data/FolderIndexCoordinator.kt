@@ -34,6 +34,7 @@ import io.github.nihildigit.pikpak.withApiPriority
 import kotlin.jvm.JvmMultifileClass
 import kotlin.jvm.JvmName
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
@@ -42,6 +43,8 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
@@ -65,6 +68,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal const val DRIVE_REPO_TAG = "DriveRepository"
 
@@ -115,10 +119,36 @@ internal class FolderIndexCoordinator(
     private val references = MutableStateFlow<Set<FolderReferenceSource>>(emptySet())
     private val dataAccount = MutableStateFlow<String?>(null)
     private val accountTransitionLock = PikoLock()
+    private val activationTokenLock = PikoLock()
+    private var latestActivationToken = 0L
     private var accountBindingReady = true
     private var persistentOpenFailed = false
 
-    private val metadataObserveQueue = Channel<() -> Unit>(capacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private sealed interface MetadataObservation {
+        val owner: PikPakClient
+        val generation: Long
+        val boundIndex: DriveTreeIndex
+
+        class Details(
+            override val owner: PikPakClient,
+            override val generation: Long,
+            override val boundIndex: DriveTreeIndex,
+            val details: List<FileDetail>,
+        ) : MetadataObservation
+
+        class TranscodeSize(
+            override val owner: PikPakClient,
+            override val generation: Long,
+            override val boundIndex: DriveTreeIndex,
+            val gcid: String,
+            val fileSizeBytes: Long,
+            val mediaId: String,
+            val streamSizeBytes: Long?,
+            val unreadable: Boolean,
+        ) : MetadataObservation
+    }
+
+    private val metadataObserveQueue = Channel<MetadataObservation>(capacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     val metadataSink: DriveMetadataSink = object : DriveMetadataSink {
         override fun capture(owner: PikPakClient): DriveDetailObserver? =
@@ -129,25 +159,17 @@ internal class FolderIndexCoordinator(
                     val generation = accountGeneration
                     val boundIndex = driveTreeIndex
                     object : BatchDriveDetailObserver {
-                        private inline fun enqueueObservation(crossinline write: () -> Unit) {
-                            metadataObserveQueue.trySend {
-                                val stillValid = withPikoLock(treeStateLock) {
-                                    ctx.clientManager.currentClient.value === owner &&
-                                        generation == accountGeneration &&
-                                        driveTreeIndex === boundIndex
-                                }
-                                if (stillValid) write()
-                            }
-                        }
-
                         override fun observe(originalFileId: String, detail: FileDetail) {
-                            enqueueObservation { boundIndex.observeDetail(detail) }
+                            metadataObserveQueue.trySend(
+                                MetadataObservation.Details(owner, generation, boundIndex, listOf(detail)),
+                            )
                         }
 
                         override fun observeBatch(details: Collection<FileDetail>) {
                             if (details.isEmpty()) return
-                            val snapshot = details.toList()
-                            enqueueObservation { boundIndex.observeDetails(snapshot) }
+                            metadataObserveQueue.trySend(
+                                MetadataObservation.Details(owner, generation, boundIndex, details.toList()),
+                            )
                         }
 
                         override fun observeTranscodeSize(
@@ -157,9 +179,18 @@ internal class FolderIndexCoordinator(
                             streamSizeBytes: Long?,
                             unreadable: Boolean,
                         ) {
-                            enqueueObservation {
-                                boundIndex.observeTranscodeSize(gcid, fileSizeBytes, mediaId, streamSizeBytes, unreadable)
-                            }
+                            metadataObserveQueue.trySend(
+                                MetadataObservation.TranscodeSize(
+                                    owner = owner,
+                                    generation = generation,
+                                    boundIndex = boundIndex,
+                                    gcid = gcid,
+                                    fileSizeBytes = fileSizeBytes,
+                                    mediaId = mediaId,
+                                    streamSizeBytes = streamSizeBytes,
+                                    unreadable = unreadable,
+                                ),
+                            )
                         }
                     }
                 }
@@ -291,8 +322,28 @@ internal class FolderIndexCoordinator(
             (marks.patchedAt[folderId] ?: 0) <= serial
     }
 
-    fun enterAccount(account: String?) = withPikoLock(accountTransitionLock) {
+    internal fun issueActivationToken(): Long = withPikoLock(activationTokenLock) { ++latestActivationToken }
+
+    private fun isActivationTokenCurrent(token: Long): Boolean =
+        withPikoLock(activationTokenLock) { token == latestActivationToken }
+
+    fun enterAccount(account: String?) {
+        val token = issueActivationToken()
+        enterAccountWithToken(account, token)
+    }
+
+    fun enterAccountAsync(account: String?): Job {
+        val token = issueActivationToken()
+        return ctx.backgroundScope.launch(Dispatchers.IO) {
+            enterAccountWithToken(account, token)
+        }
+    }
+
+    internal fun enterAccountWithToken(account: String?, token: Long) = withPikoLock(accountTransitionLock) {
+        if (!isActivationTokenCurrent(token)) return@withPikoLock
+        ctx.durableStore?.enterAccount(account)
         val retired = withPikoLock(treeStateLock) {
+            if (!isActivationTokenCurrent(token)) return@withPikoLock null
             val previous = dataAccount.value
             if (previous == account && accountBindingReady) return@withPikoLock null
             if (previous == null && accountBindingReady && ctx.treeDatabaseFactory == null) {
@@ -321,6 +372,7 @@ internal class FolderIndexCoordinator(
             old
         } ?: return@withPikoLock
         runCatching { retired.close() }.logFailure(DRIVE_REPO_TAG, "Failed to close previous account tree index")
+        if (!isActivationTokenCurrent(token)) return@withPikoLock
         val opened = runCatching {
             val database = account?.let { ctx.treeDatabaseFactory?.open(it) }
             try {
@@ -339,19 +391,35 @@ internal class FolderIndexCoordinator(
             }
         }.logFailure(DRIVE_REPO_TAG, "Failed to open tree index for acct=${logAccountSlot(account)}; staying on in-memory fallback")
         val ready = opened.getOrNull()
+        if (!isActivationTokenCurrent(token)) {
+            runCatching { ready?.close() }.logFailure(DRIVE_REPO_TAG, "Failed to close superseded account tree index")
+            return@withPikoLock
+        }
+        var published = false
         if (ready != null) {
             withPikoLock(treeStateLock) {
-                driveTreeIndex = ready
-                treeBindingFlow.value = ready
-                dataAccount.value = account
-                accountBindingReady = true
-                persistentOpenFailed = false
-                if (ready.isPersistent) populateDerivedFromTreeLocked()
+                if (isActivationTokenCurrent(token)) {
+                    driveTreeIndex = ready
+                    treeBindingFlow.value = ready
+                    dataAccount.value = account
+                    accountBindingReady = true
+                    persistentOpenFailed = false
+                    if (ready.isPersistent) populateDerivedFromTreeLocked()
+                    published = true
+                }
+            }
+            if (!published) {
+                runCatching { ready.close() }.logFailure(DRIVE_REPO_TAG, "Failed to close superseded account tree index")
+                return@withPikoLock
             }
         } else if (account != null && ctx.treeDatabaseFactory != null) {
             withPikoLock(treeStateLock) {
-                persistentOpenFailed = true
+                if (isActivationTokenCurrent(token)) {
+                    persistentOpenFailed = true
+                    published = true
+                }
             }
+            if (!published) return@withPikoLock
         }
         ctx.backgroundScope.launch { DriveAnalysisCache.clear() }
         ctx.clearChangesJournal()
@@ -392,8 +460,49 @@ internal class FolderIndexCoordinator(
                 return@runSuspendCatching host + ctx.overlay.localMounts.pathTo(localParent.id).orEmpty()
             }
             require(!LocalLocation.isLocal(fileId)) { "本地位置无效" }
+            if (VirtualVaultLocation.isVirtualFolder(fileId)) {
+                val (anchorId, virtualChain) = ctx.vaultLedger?.breadcrumbChainForVirtualFolder(fileId)
+                    ?: error(
+                        tr(
+                            "未找到引用虚拟目录",
+                            "Virtual reference folder not found",
+                            "参照仮想フォルダーが見つかりません",
+                            "참조 가상 폴더를 찾을 수 없습니다",
+                            "找不到引用虛擬資料夾",
+                        ),
+                    )
+                val anchorPath = if (anchorId.isEmpty()) {
+                    listOf(PikoDriveRepository.ROOT_BREADCRUMB)
+                } else {
+                    val anchorName = folderIndex.node(anchorId)?.takeUnless { it.provisional }?.name
+                        ?: driveTreeIndex.flow.value.entries[anchorId]?.takeIf { it.isFolder }?.name
+                        ?: fetchDetail(anchorId, asked).name
+                    locateFolder(anchorId).getOrThrow() + PikoPathBreadcrumb(anchorId, anchorName)
+                }
+                return@runSuspendCatching anchorPath + virtualChain.dropLast(1)
+            }
             val vaultEntryId = VaultEntry.entryIdOf(fileId)
             if (vaultEntryId != null) {
+                ctx.vaultLedger?.folderOfEntry(vaultEntryId)?.let { ledgerParent ->
+                    if (VirtualVaultLocation.isVirtualFolder(ledgerParent)) {
+                        val (anchorId, virtualChain) = ctx.vaultLedger.breadcrumbChainForVirtualFolder(ledgerParent)
+                            ?: error("Virtual reference folder not found")
+                        val anchorPath = if (anchorId.isEmpty()) {
+                            listOf(PikoDriveRepository.ROOT_BREADCRUMB)
+                        } else {
+                            val anchorName = folderIndex.node(anchorId)?.takeUnless { it.provisional }?.name
+                                ?: driveTreeIndex.flow.value.entries[anchorId]?.takeIf { it.isFolder }?.name
+                                ?: fetchDetail(anchorId, asked).name
+                            locateFolder(anchorId).getOrThrow() + PikoPathBreadcrumb(anchorId, anchorName)
+                        }
+                        return@runSuspendCatching anchorPath + virtualChain
+                    }
+                    if (ledgerParent.isEmpty()) return@runSuspendCatching listOf(PikoDriveRepository.ROOT_BREADCRUMB)
+                    val anchorName = folderIndex.node(ledgerParent)?.takeUnless { it.provisional }?.name
+                        ?: driveTreeIndex.flow.value.entries[ledgerParent]?.takeIf { it.isFolder }?.name
+                        ?: fetchDetail(ledgerParent, asked).name
+                    return@runSuspendCatching locateFolder(ledgerParent).getOrThrow() + PikoPathBreadcrumb(ledgerParent, anchorName)
+                }
                 val store = ctx.vaultAccessor()
                 var parentId = driveTreeIndex.file(fileId)?.parentId
                     ?: store.folderOfEntry(vaultEntryId)
@@ -483,6 +592,15 @@ internal class FolderIndexCoordinator(
     }
 
     fun knownLocalPath(folderId: String): List<PikoPathBreadcrumb>? {
+        if (VirtualVaultLocation.isVirtualFolder(folderId)) {
+            val (anchorId, virtualChain) = ctx.vaultLedger?.breadcrumbChainForVirtualFolder(folderId) ?: return null
+            val host = if (anchorId.isEmpty()) {
+                listOf(PikoDriveRepository.ROOT_BREADCRUMB)
+            } else {
+                folderIndex.pathTo(anchorId, provisional = true) ?: return null
+            }
+            return host + virtualChain
+        }
         val local = LocalLocation.of(folderId) ?: return null
         val mount = ctx.overlay.localMounts.findCached(folderId) ?: return null
         val host = folderIndex.pathTo(mount.parentFolderId, provisional = true) ?: return null
@@ -496,6 +614,7 @@ internal class FolderIndexCoordinator(
     }
 
     fun knownParentOf(fileId: String): String? {
+        ctx.vaultLedger?.nodeOf(fileId)?.parentFolderId?.let { return it }
         folderIndex.node(fileId)?.takeUnless { it.provisional }?.parentId?.let { return it }
         driveTreeIndex.file(fileId)?.takeIf { isParentFreshInTree(it.parentId) }?.parentId?.let { return it }
         return ctx.listing.listings.value.entries
@@ -771,7 +890,9 @@ internal class FolderIndexCoordinator(
                         return@withLock PikoDriveRepository.CanaryProbeResult.UNCHANGED
                     }
                     index.commitDelta(checkpoint.syncTime).also { parents ->
-                        folderIndex.removed(oldFolders.keys.filter { index.file(it) == null }, emptySet())
+                        val currentFolders = index.flow.value.entries.keys
+                        val removedFolders = oldFolders.keys.filter { it !in currentFolders }
+                        if (removedFolders.isNotEmpty()) folderIndex.removed(removedFolders, emptySet())
                         populateDerivedFromTreeLocked()
                         normalizeLocations()
                         markCanaryPatched(parents)
@@ -1359,18 +1480,14 @@ internal class FolderIndexCoordinator(
                                                 }
                                                 index.appendCandidate(candidate, enriched, checkpoint)
                                                 if (checkpoint != null) hasSavedCheckpoint = true
-                                                var learnedFolders = false
                                                 val touchedManifestFolders = ArrayList<String>()
+                                                val learnedPageFolders = if (isShadowRebuild) emptyList() else enriched.filter { it.isFolder }
                                                 withPikoLock(treeStateLock) {
                                                     if (!isCurrent()) throw CancellationException("Account changed")
                                                     folderCount = nextFolderCount
                                                     fileCount = nextFileCount
+                                                    val learnedFolders = learnedPageFolders.isNotEmpty() && folderIndex.learnedBatch(learnedPageFolders)
                                                     for (entry in enriched) {
-                                                        if (entry.isFolder && !isShadowRebuild &&
-                                                            folderIndex.learned(entry.id, entry.name, entry.parentId, isFolder = true, trashed = entry.trashed)
-                                                        ) {
-                                                            learnedFolders = true
-                                                        }
                                                         if (VaultStore.looksLikeManifest(entry)) {
                                                             manifestByFolder.getOrPut(entry.parentId) { mutableListOf() }.add(entry)
                                                             touchedManifestFolders += entry.parentId
@@ -1475,7 +1592,13 @@ internal class FolderIndexCoordinator(
                                             if (!isCurrent()) throw CancellationException("Account changed")
                                             PikoWorkloadGovernor.Shared.awaitNoUrgentPlayback()
                                             if (!isCurrent()) throw CancellationException("Account changed")
-                                            val entries = store.read(folderId, manifests).getOrNull() ?: continue
+                                            val entries = store.readCommitted(manifests)
+                                                .logFailure(DRIVE_REPO_TAG, "Inline manifest backfill failed in ${logFolder(folderId)} (acct=$acctSlot)")
+                                                .getOrNull()
+                                            if (entries == null) {
+                                                uncachedManifestFolders += folderId to manifests
+                                                continue
+                                            }
                                             readyBatch += folderId to entries
                                             resolvedVaultMeta += folderId to entries
                                             if (readyBatch.size >= 64) {
@@ -1518,7 +1641,7 @@ internal class FolderIndexCoordinator(
                                 }
                                 committedSuccessfully = true
                                 for ((folderId, entries) in resolvedVaultMeta) {
-                                    ctx.overlay.vaultStars.reconcileFolder(folderId, entries, expectedAccount = ctx.currentAccount)
+                                    ctx.overlay.reconcileVaultStarsInFolder(folderId, entries)
                                     ctx.listing.childContents.markVaulted(folderId, entries.any { it.isArchived })
                                     ctx.listing.childContents.rememberCover(folderId, entries.coverGcid().orEmpty())
                                 }
@@ -1553,21 +1676,33 @@ internal class FolderIndexCoordinator(
                                                             PikoWorkloadGovernor.Shared.awaitNoUrgentPlayback()
                                                             if (!isCurrent()) return@withPermit
                                                             val winnerId = store.winnerOf(manifests)?.id
-                                                            val entries = store.read(folderId, manifests).getOrNull() ?: return@withPermit
+                                                            val entries = store.readCommitted(manifests)
+                                                                .logFailure(DRIVE_REPO_TAG, "Background manifest backfill failed in ${logFolder(folderId)} (acct=$acctSlot)")
+                                                                .getOrNull() ?: return@withPermit
                                                             if (!isCurrent()) return@withPermit
-                                                            val accepted = index.putVaultEntries(
-                                                                folderId = folderId,
-                                                                entries = entries,
-                                                                expectedManifestId = winnerId,
-                                                                requireMatch = true,
-                                                            )
-                                                            if (accepted) {
-                                                                withPikoLock(treeStateLock) {
-                                                                    if (!isCurrent()) return@withPikoLock
-                                                                    ctx.overlay.vaultStars.reconcileFolder(folderId, entries, expectedAccount = ctx.currentAccount)
+                                                            var accepted = false
+                                                            withPikoLock(treeStateLock) {
+                                                                if (!isCurrent()) return@withPikoLock
+                                                                val starredIds = ctx.overlay.vaultStars.flow.value.values
+                                                                    .asSequence()
+                                                                    .filter { it.starred }
+                                                                    .mapTo(HashSet()) { it.entryId }
+                                                                accepted = index.putVaultEntries(
+                                                                    folderId,
+                                                                    entries,
+                                                                    winnerId,
+                                                                    true,
+                                                                    starredIds,
+                                                                    optimistic = false,
+                                                                )
+                                                                if (accepted) {
+                                                                    ctx.overlay.reconcileVaultStarsInFolder(folderId, entries)
                                                                     ctx.listing.childContents.markVaulted(folderId, entries.any { it.isArchived })
                                                                     ctx.listing.childContents.rememberCover(folderId, entries.coverGcid().orEmpty())
                                                                 }
+                                                            }
+                                                            if (accepted) {
+                                                                ctx.folderChanges.tryEmit(DriveChange.ContentsChanged(setOf(folderId)))
                                                             }
                                                         }
                                                     }
@@ -1708,7 +1843,7 @@ internal class FolderIndexCoordinator(
                                                 if (!isCurrent()) throw CancellationException("Account changed")
                                                 PikoWorkloadGovernor.Shared.awaitNoUrgentPlayback()
                                                 if (!isCurrent()) throw CancellationException("Account changed")
-                                                val entries = store.read(folderId, manifests)
+                                                val entries = store.readCommitted(manifests)
                                                     .logFailure(DRIVE_REPO_TAG, "In-memory tree build failed to read vault manifest in ${logFolder(folderId)} (acct=$acctSlot)")
                                                     .getOrDefault(emptyList())
                                                 withPikoLock(treeStateLock) {
@@ -1832,10 +1967,65 @@ internal class FolderIndexCoordinator(
         }
     }
 
+    private fun flushMetadataObservations(batch: List<MetadataObservation>) {
+        if (batch.isEmpty()) return
+        val detailsByIndex = LinkedHashMap<DriveTreeIndex, MutableList<FileDetail>>()
+        val transcodesByIndex = LinkedHashMap<DriveTreeIndex, MutableList<SqliteTreeStore.TranscodeSizeObservation>>()
+        withPikoLock(treeStateLock) {
+            val currentClient = ctx.clientManager.currentClient.value
+            val currentGen = accountGeneration
+            val currentIndex = driveTreeIndex
+            for (obs in batch) {
+                if (currentClient !== obs.owner || currentGen != obs.generation || currentIndex !== obs.boundIndex) continue
+                when (obs) {
+                    is MetadataObservation.Details -> {
+                        detailsByIndex.getOrPut(obs.boundIndex) { ArrayList() }.addAll(obs.details)
+                    }
+                    is MetadataObservation.TranscodeSize -> {
+                        val key = ContentKey.of(obs.gcid, obs.fileSizeBytes) ?: continue
+                        transcodesByIndex.getOrPut(obs.boundIndex) { ArrayList() }.add(
+                            SqliteTreeStore.TranscodeSizeObservation(
+                                key = key,
+                                mediaId = obs.mediaId,
+                                streamSizeBytes = obs.streamSizeBytes,
+                                unreadable = obs.unreadable,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        for ((index, details) in detailsByIndex) {
+            runCatching { index.observeDetails(details) }
+                .logFailure(DRIVE_REPO_TAG, "Async metadata details batch failed")
+        }
+        for ((index, transcodes) in transcodesByIndex) {
+            runCatching { index.observeTranscodeSizesBatch(transcodes) }
+                .logFailure(DRIVE_REPO_TAG, "Async metadata transcode batch failed")
+        }
+    }
+
     fun startBackgroundWorkers() {
-        ctx.backgroundScope.launch {
-            for (task in metadataObserveQueue) {
-                runCatching(task).logFailure(DRIVE_REPO_TAG, "Async metadata observation failed")
+        ctx.backgroundScope.launch(Dispatchers.IO) {
+            val batch = ArrayList<MetadataObservation>(METADATA_BATCH_MAX_ITEMS)
+            for (first in metadataObserveQueue) {
+                batch.clear()
+                batch.add(first)
+                val deadline = TimeSource.Monotonic.markNow() + METADATA_BATCH_WINDOW
+                while (batch.size < METADATA_BATCH_MAX_ITEMS) {
+                    val immediate = metadataObserveQueue.tryReceive().getOrNull()
+                    if (immediate != null) {
+                        batch.add(immediate)
+                        continue
+                    }
+                    val remainingMs = (deadline - TimeSource.Monotonic.markNow()).inWholeMilliseconds
+                    if (remainingMs <= 0L) break
+                    val next = withTimeoutOrNull(remainingMs) { metadataObserveQueue.receiveCatching().getOrNull() }
+                        ?: break
+                    batch.add(next)
+                }
+                runCatching { flushMetadataObservations(batch) }
+                    .logFailure(DRIVE_REPO_TAG, "Async metadata observation batch failed")
             }
         }
         ctx.backgroundScope.launch {
@@ -1866,6 +2056,8 @@ internal class FolderIndexCoordinator(
         const val MAX_LOCATE_DEPTH = 64
         const val MANIFEST_WARMUP_CONCURRENCY = 4
         const val INLINE_MANIFEST_BACKFILL_THRESHOLD = 8
+        const val METADATA_BATCH_MAX_ITEMS = 64
+        val METADATA_BATCH_WINDOW = 200.milliseconds
         val CANARY_PROBE_COOLDOWN = 60.seconds
         const val CANARY_WINDOW_SIZE = 500
         const val MAX_CANARY_PAGES = 4

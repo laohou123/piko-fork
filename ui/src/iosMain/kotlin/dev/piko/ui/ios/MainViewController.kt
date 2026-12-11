@@ -4,6 +4,7 @@ package dev.piko.ui.ios
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.window.ComposeUIViewController
@@ -17,9 +18,12 @@ import dev.piko.shared.storage.SandboxPaths
 import dev.piko.shared.storage.createIosAppDirectories
 import dev.piko.ui.PikoApp
 import dev.piko.ui.PikoServices
+import dev.piko.ui.VideoPlayerHost
 import dev.piko.ui.image.installIosImageLoader
 import dev.piko.ui.platform.IosPikoPlatform
+import dev.piko.ui.theme.ThemeMode
 import dev.piko.ui.theme.appearanceFlow
+import dev.piko.ui.theme.isEInk
 import kotlin.native.Platform
 import kotlin.native.ReportUnhandledExceptionHook
 import kotlin.native.setUnhandledExceptionHook
@@ -92,8 +96,15 @@ private object IosProcess {
 
     val services = createIosServices(directories, appScope, keychainService)
     val platform = IosPikoPlatform(directories)
-    private val playerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    val videoPlayer = iosVideoPlayerHost(services, playerScope, platform = platform)
+    val videoPlayer: VideoPlayerHost = VideoPlayerHost.InApp { screen, onBack ->
+        IosVideoPlayerScreen(
+            initialFileId = screen.fileId,
+            initialFileName = screen.fileName,
+            initialLocalPath = screen.localPath,
+            initialStartMillis = screen.startMillis,
+            onBackClick = onBack,
+        )
+    }
 }
 
 @Composable
@@ -141,6 +152,14 @@ private fun IosRoot(
     val initialAppearance = remember { runBlocking { services.preferences.appearanceFlow(dynamicColorAvailable = false).first() } }
     val appearance by services.preferences.appearanceFlow(dynamicColorAvailable = false)
         .collectAsStateWithLifecycle(initialValue = initialAppearance)
+    val interfaceStyle = when {
+        appearance.isEInk || appearance.mode == ThemeMode.LIGHT -> 1
+        appearance.mode == ThemeMode.DARK -> 2
+        else -> 0
+    }
+    LaunchedEffect(interfaceStyle) {
+        IosHostBridge.setUserInterfaceStyle(interfaceStyle)
+    }
     PikoApp(
         services = services,
         platform = platform,

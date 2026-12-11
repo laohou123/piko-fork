@@ -119,6 +119,7 @@ internal class DriveListingProjection(
     var foldersFirst by mutableStateOf(initialSnapshot.foldersFirst)
         private set
     private var globalSortOrder = resolvedInitialSortOrder
+    private var skipInitialSortReplay = initialSortOrder != null
     private val folderSortLock = PikoLock()
     private val folderSortOrders = LinkedHashMap<String, PikoFileSortOrder>()
 
@@ -264,6 +265,26 @@ internal class DriveListingProjection(
 
     private var cachedSupplementalSource: List<FileStat>? = null
     private var cachedSupplementalById: Map<String, FileStat> = emptyMap()
+    private val recentlySeenLock = PikoLock()
+    private val recentlySeenFiles = LinkedHashMap<String, FileStat>()
+
+    private fun rememberSeenFiles(items: Collection<FileStat>) {
+        if (items.isEmpty()) return
+        withPikoLock(recentlySeenLock) {
+            for (file in items) {
+                recentlySeenFiles.remove(file.id)
+                recentlySeenFiles[file.id] = file
+            }
+            while (recentlySeenFiles.size > MAX_RECENTLY_SEEN_FILES) {
+                val eldest = recentlySeenFiles.keys.firstOrNull() ?: break
+                recentlySeenFiles.remove(eldest)
+            }
+        }
+    }
+
+    private fun clearRecentlySeenFiles() {
+        withPikoLock(recentlySeenLock) { recentlySeenFiles.clear() }
+    }
 
     private fun supplementalFile(id: String): FileStat? {
         val list = ctx.supplementalFiles()
@@ -282,7 +303,9 @@ internal class DriveListingProjection(
     fun knownFile(id: String): FileStat? = displayedFilesById[id]
         ?: filesById[id]
         ?: supplementalFile(id)
-        ?: ctx.driveRepo.knownFile(id)
+        ?: withPikoLock(recentlySeenLock) { recentlySeenFiles[id] }
+        ?: ctx.driveRepo.optimisticCandidates().firstOrNull { it.id == id }
+        ?: ctx.driveRepo.driveTreeIndex.flow.value.entries[id]
 
     val sectionHeaders: List<IndexedValue<DriveListItem.SectionHeader>> by derivedStateOf {
         displayItems.withIndex().mapNotNull { (index, item) ->
@@ -498,12 +521,14 @@ internal class DriveListingProjection(
                             loadedFolderId = folderId
                             ctx.selection.revealHighlightedItems(structure, ctx.selection.highlightedFileIds)
                             analysis = FolderAnalysis(folderId, merged, structure)
-                            isLoading = false
+                            // 缓存命中空列表时保持骨架屏直至远端确认确实为空，避免弱网下过早误显「此文件夹为空」
+                            isLoading = result.cached && merged.isEmpty()
                             if (!result.cached) {
                                 loadError = null
                                 isRefreshing = false
                             }
                         }
+                        rememberSeenFiles(raw)
                     }
                 }
             }
@@ -787,13 +812,16 @@ internal class DriveListingProjection(
         )
     }
 
-    private fun showLibrary(library: DriveLibrary, listing: LibraryListing) = Snapshot.withMutableSnapshot {
-        baseFiles = listing.files
-        if (!ctx.search.isGlobalSearchActive) {
-            ctx.selection.retainSelected(listing.files.mapTo(HashSet()) { it.id })
+    private fun showLibrary(library: DriveLibrary, listing: LibraryListing) {
+        rememberSeenFiles(listing.files)
+        Snapshot.withMutableSnapshot {
+            baseFiles = listing.files
+            if (!ctx.search.isGlobalSearchActive) {
+                ctx.selection.retainSelected(listing.files.mapTo(HashSet()) { it.id })
+            }
+            libraryEvents = listing.events
+            loadedFolderId = library.id
         }
-        libraryEvents = listing.events
-        loadedFolderId = library.id
     }
 
     private suspend fun fetchLibrary(library: DriveLibrary): Result<LibraryListing> = when (library) {
@@ -895,6 +923,7 @@ internal class DriveListingProjection(
             }
             ctx.scope.launch { ctx.preferences.saveFolderSortOrders(serialized) }
         } else {
+            skipInitialSortReplay = true
             globalSortOrder = order
             ctx.scope.launch { ctx.preferences.setDriveSortOrder(order.name) }
         }
@@ -1023,6 +1052,7 @@ internal class DriveListingProjection(
             ctx.driveRepo.clientRevision.collect { revision ->
                 if (revision != previous && ctx.canAcceptAction()) {
                     libraryListings.clear()
+                    clearRecentlySeenFiles()
                     if (ctx.archiveView() != null) load()
                 }
                 previous = revision
@@ -1056,8 +1086,8 @@ internal class DriveListingProjection(
             var firstEmission = true
             ctx.preferences.driveSortOrderFlow.collect { stored ->
                 val parsed = PikoFileSortOrder.entries.firstOrNull { it.name == stored } ?: return@collect
-                // 若调用方显式传了 initialSortOrder（如测试），跳过首个默认流回放，仅响应后续变更
-                if (firstEmission && initialSortOrder != null) {
+                // 若调用方显式传了 initialSortOrder 或在首帧流回放前调了 changeSortOrder，跳过旧默认流回放，仅响应后续变更
+                if (firstEmission && skipInitialSortReplay) {
                     firstEmission = false
                     return@collect
                 }
@@ -1406,5 +1436,6 @@ internal class DriveListingProjection(
 
     private companion object {
         const val PREFETCH_DWELL_MILLIS = 400L
+        const val MAX_RECENTLY_SEEN_FILES = 2_048
     }
 }

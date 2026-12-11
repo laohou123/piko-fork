@@ -7,3 +7,14 @@
 -keepnames class * extends java.lang.Throwable
 -keepnames class * extends java.lang.Exception
 -keepnames class * extends java.lang.RuntimeException
+
+# JNI bridge and callback invoked from libpiko_ffmpeg_audio.so via GetMethodID.
+-keepclasseswithmembernames,includedescriptorclasses class dev.piko.ui.screens.player.AndroidFfmpegAudioBridge {
+    native <methods>;
+}
+-keep interface dev.piko.ui.screens.player.AndroidFfmpegAudioBridge$IoCallback {
+    int readAt(long, byte[], int);
+}
+-keepclassmembers class * implements dev.piko.ui.screens.player.AndroidFfmpegAudioBridge$IoCallback {
+    int readAt(long, byte[], int);
+}

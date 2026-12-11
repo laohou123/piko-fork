@@ -36,9 +36,10 @@
     int invoke(java.lang.foreign.MemorySegment, java.lang.foreign.MemorySegment, java.lang.foreign.MemorySegment);
 }
 
-# FFM 下调句柄的 MethodHandle.invokeExact 属签名多态（@PolymorphicSignature），
+# FFM 下调句柄的 MethodHandle.invokeExact 与捕获状态读取的 VarHandle.get 均属签名多态（@PolymorphicSignature），
 # ProGuard 逐字核对库方法签名时会报找不到。
 -dontwarn java.lang.invoke.MethodHandle
+-dontwarn java.lang.invoke.VarHandle
 
 # 触摸桥（compose-windows-touch）经反射取 Compose Desktop 的内部入口，注入 WM_POINTER 的触摸。
 # 取不到时静默退回鼠标路径，release 里看不出来，所以这些成员要显式保留。
@@ -89,10 +90,12 @@
 -keepclassmembers class org.jetbrains.skiko.renderer.Direct3DRenderer {
     *** device;
     *** context;
+    *** drawLock;
 }
 -keepclassmembers class org.jetbrains.skiko.renderer.MetalRenderer {
     *** adapter;
     *** context;
+    *** drawLock;
 }
 -keepclassmembers class org.jetbrains.skiko.MetalAdapter {
     *** getPtr();
@@ -119,9 +122,8 @@
     public static void access$destroyContext(...);
 }
 
-# sqlite-jdbc：JDBC Driver 经 ServiceLoader 装载，NativeDB 与进度/函数回调由原生 sqlite3 经 JNI 按签名反射查找
--keep class org.sqlite.** { *; }
--dontwarn org.sqlite.**
+# androidx.sqlite:sqlite-bundled：桌面 ProGuard 不自动读取 JAR 内 META-INF/proguard，须保留 JNI 注册目标类与 native 方法
+-keep class androidx.sqlite.driver.bundled.** { *; }
 
 # ServiceLoader 装载的实现类。ProGuard 不像 R8 那样自动保留 META-INF/services 里列出的类
 -keep class coil3.network.okhttp.internal.OkHttpNetworkFetcherServiceLoaderTarget { *; }
