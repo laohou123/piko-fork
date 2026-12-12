@@ -72,37 +72,40 @@ private fun formatTreeIndexMetrics(
 ): String? {
     val hasCounts = progress.foldersRead > 0 || progress.filesRead > 0
     val hasManifests = progress.manifestsTotal > 0
-    if (hasManifests) {
-        val done = progress.manifestsRead.coerceAtMost(progress.manifestsTotal)
-        val total = progress.manifestsTotal
-        return if (hasCounts) {
-            tr(
-                "${progress.foldersRead} 文件夹，${progress.filesRead} 文件，归档 $done/$total",
-                "${progress.foldersRead} folders, ${progress.filesRead} files, $done/$total",
-                "${progress.foldersRead} フォルダ、${progress.filesRead} 件、$done/$total",
-                "폴더 ${progress.foldersRead}, 파일 ${progress.filesRead}, $done/$total",
-                "${progress.foldersRead} 資料夾，${progress.filesRead} 檔案，歸檔 $done/$total",
-            )
-        } else {
-            tr(
-                "归档清单 $done / $total",
-                "Archives $done / $total",
-                "アーカイブ $done / $total",
-                "보관 목록 $done / $total",
-                "歸檔清單 $done / $total",
-            )
+    val base = when {
+        hasManifests -> {
+            val done = progress.manifestsRead.coerceAtMost(progress.manifestsTotal)
+            val total = progress.manifestsTotal
+            if (hasCounts) {
+                tr(
+                    "${progress.foldersRead} 文件夹，${progress.filesRead} 文件，归档 $done/$total",
+                    "${progress.foldersRead} folders, ${progress.filesRead} files, $done/$total",
+                    "${progress.foldersRead} フォルダ、${progress.filesRead} 件、$done/$total",
+                    "폴더 ${progress.foldersRead}, 파일 ${progress.filesRead}, $done/$total",
+                    "${progress.foldersRead} 資料夾，${progress.filesRead} 檔案，歸檔 $done/$total",
+                )
+            } else {
+                tr(
+                    "归档清单 $done / $total",
+                    "Archives $done / $total",
+                    "アーカイブ $done / $total",
+                    "보관 목록 $done / $total",
+                    "歸檔清單 $done / $total",
+                )
+            }
         }
-    }
-    if (hasCounts) {
-        return tr(
+        hasCounts -> tr(
             "${progress.foldersRead} 文件夹，${progress.filesRead} 文件",
             "${progress.foldersRead} folders, ${progress.filesRead} files",
             "${progress.foldersRead} フォルダ、${progress.filesRead} 件",
             "폴더 ${progress.foldersRead}, 파일 ${progress.filesRead}",
             "${progress.foldersRead} 資料夾，${progress.filesRead} 檔案",
         )
-    }
-    return null
+        else -> null
+    } ?: return null
+    // 计数一直涨但看不出要多久，把已耗时挂上去，至少能有"它在动"的确定感
+    val seconds = progress.elapsedMillis / 1000
+    return if (progress.isBuilding && seconds >= 3) "$base · ${seconds}s" else base
 }
 
 /**
@@ -165,6 +168,22 @@ fun TreeIndexProgressBanner(
                         softWrap = false,
                     )
                 }
+            }
+            if (progress.isBuilding && progress.isInitialBlocking) {
+                // 首次建索引要几十秒，切后台会被系统回收、下次只能从断点重来；
+                // 这句提示是让用户知道"等它在这破进度条走完"比来回切更快。
+                Text(
+                    text = tr(
+                        "首次建立索引较慢，请保持应用在前台，建好后不再重复",
+                        "The first index build takes a while — keep the app in the foreground. It won't repeat.",
+                        "初回の索引作成は時間がかかります。アプリを前面に保ってください。完了後は再実行されません。",
+                        "첫 색인 생성은 오래 걸립니다. 앱을 앞에 두세요. 완료 후에는 반복되지 않습니다.",
+                        "首次建立索引較慢，請保持應用在前台，建好後不再重複",
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                )
             }
             when {
                 determinateFraction != null -> LinearProgressIndicator(

@@ -278,6 +278,8 @@ open class PikoDriveRepository(
         val filesRead: Int = 0,
         val manifestsRead: Int = 0,
         val manifestsTotal: Int = 0,
+        /** 本轮构建已耗时（毫秒）。0 表示尚未开始计时。 */
+        val elapsedMillis: Long = 0,
     )
 
     enum class CanaryProbeResult { UNCHANGED, INCREMENTAL_PATCH, FULL_REBUILD }

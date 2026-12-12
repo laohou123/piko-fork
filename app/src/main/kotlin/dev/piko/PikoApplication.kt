@@ -135,6 +135,39 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
         PikoMemoryGovernor.Shared.onPlatformTrim(MemoryTrim.Critical)
     }
 
+    /**
+     * 把旧版本留在 cacheDir 的树索引库搬到 filesDir。
+     *
+     * 只在目标目录还没有任何文件时执行（首次升级到本版本）。
+     * `.db` / `.db-wal` / `.db-shm` 必须一起搬，否则 WAL 里的已提交页会丢。
+     * 同一分区内 rename 是原子的；rename 不可用时退回拷贝，拷贝失败则清掉半成品，
+     * 让上层走一次干净的全量重建，而不是留下一个损坏的库。
+     */
+    private fun adoptLegacyTreeIndex(legacy: File, target: File) {
+        if (target.isDirectory && target.listFiles()?.isNotEmpty() == true) return
+        val sources = legacy.listFiles()?.filter { it.isFile } ?: return
+        if (sources.isEmpty()) return
+        if (!target.isDirectory && !target.mkdirs()) {
+            PikoLog.w("App", "Tree index migration skipped: cannot create ${target.path}")
+            return
+        }
+        var moved = 0
+        for (src in sources) {
+            val dst = File(target, src.name)
+            if (dst.exists()) continue
+            val ok = runCatching {
+                src.renameTo(dst) || src.copyTo(dst, overwrite = true).length() == src.length()
+            }.getOrDefault(false)
+            if (ok) {
+                moved++
+                if (src.exists()) src.delete()
+            } else {
+                dst.delete()
+            }
+        }
+        PikoLog.i("App", "Migrated tree index store cacheDir -> filesDir (files=$moved, dir=${target.path})")
+    }
+
     private fun applyMemoryPolicy(policy: MemoryPolicy) {
         if (::services.isInitialized) {
             services.clientManager.setTransportMemoryBudgetBytes(policy.cacheBudget(baseTransportBudgetBytes))
@@ -164,6 +197,12 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
             transportMemoryBudgetBytes = baseTransportBudgetBytes,
             restoreLocallyImmediately = true,
         )
+        // 目录树索引库（SQLite WAL）放 filesDir，不能放 cacheDir：cacheDir 会被系统空间清理、
+        // 手机管家、各类"清理缓存"无通知删除，库一没就得全量重建（本机约 60 秒），
+        // 期间切后台还会被回收，形成"一直转圈然后闪退"的循环。
+        val treeIndexRoot = File(filesDir, "piko/trees").also { target ->
+            adoptLegacyTreeIndex(File(cacheDir, "piko/trees"), target)
+        }
         val clipCache = FileClipCache(File(cacheDir, "piko/clip-cache"))
         val mediaRepository = PikoMediaRepository(
             clientManager,
@@ -191,7 +230,7 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
             fileCachePool = downloadManager.fileCachePool,
             storyboardCache = storyboardCache,
             clipCache = clipCache,
-            treeIndexDir = File(cacheDir, "piko/trees"),
+            treeIndexDir = treeIndexRoot,
             initialPolicy = CachePolicy(
                 maxTotalBytes = initialCacheSnapshot.cacheMaxBytes,
                 maxAgeDays = initialCacheSnapshot.cacheMaxAgeDays,
@@ -211,7 +250,7 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
             uploadSources = AndroidPikoUploadSources(this),
             localFileAccess = { changed -> dev.piko.platform.AndroidLocalFileAccess(this, appScope, changed) },
             cacheStore = cacheStore,
-            treeDatabaseFactory = dev.piko.shared.data.AndroidPikoTreeDatabaseFactory(File(cacheDir, "piko/trees")),
+            treeDatabaseFactory = dev.piko.shared.data.AndroidPikoTreeDatabaseFactory(treeIndexRoot),
             durableDatabaseFactory = dev.piko.shared.data.AndroidPikoTreeDatabaseFactory(File(noBackupFilesDir, "piko/work")),
             storyboardCache = storyboardCache,
             cacheManager = cacheManager,

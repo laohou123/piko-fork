@@ -1353,6 +1353,13 @@ internal class FolderIndexCoordinator(
                             )
                             gen to changeMarks.value.serial
                         }
+                        PikoLog.i(
+                            DRIVE_REPO_TAG,
+                            "Tree index build started (acct=$acctSlot, " +
+                                "mode=${if (isShadowRebuild) "shadow" else if (initialResume != null) "resume" else "full"}, " +
+                                "pageSize=$TREE_SYNC_PAGE_SIZE, manifestConcurrency=$MANIFEST_WARMUP_CONCURRENCY, " +
+                                "checkpointEveryPages=$CHECKPOINT_EVERY_PAGES)",
+                        )
                         var candidate = initialCandidate
                         var committed = false
                         var abortOnExit = isShadowRebuild
@@ -1364,6 +1371,8 @@ internal class FolderIndexCoordinator(
                                 "Resuming interrupted SQLite WAL tree build (acct=$acctSlot, folders=${initialResume.foldersRead}, files=${initialResume.filesRead})",
                             )
                         }
+                        // 声明在 try 外：catch 分支打失败日志时要用它（try 内局部变量在 catch 里不可见）
+                        var pagesFetchedInPass = 0
                         try {
                             var folderCount = initialResume?.foldersRead ?: 0
                             var fileCount = initialResume?.filesRead ?: 0
@@ -1421,10 +1430,9 @@ internal class FolderIndexCoordinator(
                                         }
                                     }
                                 }
-                                var pagesFetchedInPass = 0
                                 suspend fun runPaginatedIngest(startToken: String) {
                                     pagesFetchedInPass = 0
-                                    val pageChannel = Channel<FileListPage>(capacity = 4)
+                                    val pageChannel = Channel<FileListPage>(capacity = TREE_PAGE_PIPELINE_DEPTH)
                                     coroutineScope {
                                         val producer = launch {
                                             withApiPriority(ApiRequestPriority.BACKGROUND) {
@@ -1435,7 +1443,11 @@ internal class FolderIndexCoordinator(
                                                     do {
                                                         currentCoroutineContext().ensureActive()
                                                         if (!isCurrent()) throw CancellationException("Account changed")
-                                                        val page = asked.listFileChangesPage(sinceSyncTime = "", pageToken = nextToken, pageSize = 500)
+                                                        val page = asked.listFileChangesPage(
+                                                            sinceSyncTime = "",
+                                                            pageToken = nextToken,
+                                                            pageSize = TREE_SYNC_PAGE_SIZE,
+                                                        )
                                                         pagesFetchedInPass++
                                                         pageChannel.send(page)
                                                         nextToken = page.nextPageToken
@@ -1463,7 +1475,11 @@ internal class FolderIndexCoordinator(
                                                 }
                                                 val nextFolderCount = folderCount + pageFolders
                                                 val nextFileCount = fileCount + pageFiles
-                                                val checkpoint = if (!isShadowRebuild && page.nextPageToken.isNotBlank()) {
+                                                // 断点每 CHECKPOINT_EVERY_PAGES 页落一次盘：写入事务里每个 meta UPDATE 都要过 fsync，
+                                                // 逐页存会让 40+ 页的全量扫描多出几十次同步写。代价是被杀后最多重扫 3 页。
+                                                val checkpoint = if (!isShadowRebuild && page.nextPageToken.isNotBlank() &&
+                                                    pagesFetchedInPass % CHECKPOINT_EVERY_PAGES == 0
+                                                ) {
                                                     DriveTreeIndex.CandidateResumeCheckpoint(
                                                         generation = candidate,
                                                         pageToken = page.nextPageToken,
@@ -1479,7 +1495,17 @@ internal class FolderIndexCoordinator(
                                                     if (!isCurrent()) throw CancellationException("Account changed")
                                                 }
                                                 index.appendCandidate(candidate, enriched, checkpoint)
-                                                if (checkpoint != null) hasSavedCheckpoint = true
+                                                if (checkpoint != null) {
+                                                    hasSavedCheckpoint = true
+                                                    if (pagesFetchedInPass % (CHECKPOINT_EVERY_PAGES * 4) == 0) {
+                                                        PikoLog.i(
+                                                            DRIVE_REPO_TAG,
+                                                            "Tree index build progress (acct=$acctSlot, pages=$pagesFetchedInPass, " +
+                                                                "folders=$nextFolderCount, files=$nextFileCount, " +
+                                                                "elapsedMs=${started.elapsedNow().inWholeMilliseconds})",
+                                                        )
+                                                    }
+                                                }
                                                 val touchedManifestFolders = ArrayList<String>()
                                                 val learnedPageFolders = if (isShadowRebuild) emptyList() else enriched.filter { it.isFolder }
                                                 withPikoLock(treeStateLock) {
@@ -1498,6 +1524,7 @@ internal class FolderIndexCoordinator(
                                                             foldersRead = folderCount,
                                                             filesRead = fileCount,
                                                             manifestsTotal = manifestByFolder.size,
+                                                            elapsedMillis = started.elapsedNow().inWholeMilliseconds,
                                                         )
                                                     }
                                                     if (learnedFolders) normalizeLocations()
@@ -1713,6 +1740,17 @@ internal class FolderIndexCoordinator(
                                 }
                             }
                         } catch (failure: Exception) {
+                            // 取消（切账号、重建被顶替、进程收尾）不是失败，别污染日志
+                            if (failure !is CancellationException && isCurrent()) {
+                                val progress = _treeBuildProgressFlow.value
+                                PikoLog.w(
+                                    DRIVE_REPO_TAG,
+                                    "Tree index build failed (acct=$acctSlot, pages=$pagesFetchedInPass, " +
+                                        "folders=${progress.foldersRead}, files=${progress.filesRead}, " +
+                                        "elapsedMs=${started.elapsedNow().inWholeMilliseconds})",
+                                    failure,
+                                )
+                            }
                             if (isCurrent()) throw failure
                         } finally {
                             val preserveCheckpoint = !abortOnExit && hasSavedCheckpoint && !isShadowRebuild
@@ -2054,7 +2092,16 @@ internal class FolderIndexCoordinator(
 
     private companion object {
         const val MAX_LOCATE_DEPTH = 64
-        const val MANIFEST_WARMUP_CONCURRENCY = 4
+        const val MANIFEST_WARMUP_CONCURRENCY = 6
+        /**
+         * 全量扫描的分页大小。`/drive/v1/files` 的 `limit` 在 SDK 里 `require(pageSize in 1..500)`，
+         * 服务端同样按 500 截断，所以这里不是可调优参数，提吞吐只能靠流水线深度与并发。
+         */
+        const val TREE_SYNC_PAGE_SIZE = 500
+        /** 分页流水线深度：生产者最多领先消费者 8 页，避免落盘抖动时把网络空等放大。 */
+        const val TREE_PAGE_PIPELINE_DEPTH = 8
+        /** 全量扫描的断点落盘间隔（页）。 */
+        const val CHECKPOINT_EVERY_PAGES = 4
         const val INLINE_MANIFEST_BACKFILL_THRESHOLD = 8
         const val METADATA_BATCH_MAX_ITEMS = 64
         val METADATA_BATCH_WINDOW = 200.milliseconds
