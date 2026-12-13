@@ -212,7 +212,7 @@ object VaultEdits {
         val nowMs = Clock.System.now().toEpochMilliseconds()
         current.map {
             if (it.id == id && it.name != name) {
-                it.copy(name = name, updatedAt = maxOf(it.effectiveUpdatedAt + 1L, nowMs))
+                it.copy(name = withOriginalExtension(name, it.name), updatedAt = maxOf(it.effectiveUpdatedAt + 1L, nowMs))
             } else {
                 it
             }
@@ -226,12 +226,30 @@ object VaultEdits {
             current.map { entry ->
                 val targetName = renames[entry.id]
                 if (targetName != null && targetName != entry.name) {
-                    entry.copy(name = targetName, updatedAt = maxOf(entry.effectiveUpdatedAt + 1L, nowMs))
+                    entry.copy(
+                        name = withOriginalExtension(targetName, entry.name),
+                        updatedAt = maxOf(entry.effectiveUpdatedAt + 1L, nowMs),
+                    )
                 } else {
                     entry
                 }
             }
         }
+    }
+
+    /**
+     * 改名后把原扩展名补回来。
+     *
+     * 引用条目在网盘页只显示名字，用户通常只写番号（`MUDR-414`）。扩展名一丢，
+     * 海报墙按扩展名判视频就认不出来（清单里没记 mimeType、时长的那批老条目尤其如此），
+     * 表现就是「网盘里能看到、海报墙上没有」。扩展名属于文件类型，不该由输入决定；
+     * 用户自己写了带点的名字就当他明确指定，不动。
+     */
+    private fun withOriginalExtension(newName: String, oldName: String): String {
+        val dot = oldName.lastIndexOf('.')
+        if (dot <= 0 || dot == oldName.lastIndex) return newName
+        if (newName.contains('.')) return newName
+        return newName + oldName.substring(dot)
     }
 
     fun remove(ids: Set<String>): VaultEdit = { current -> current.filterNot { it.id in ids } }

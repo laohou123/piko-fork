@@ -394,7 +394,13 @@ class PosterWallState(
     private fun VaultEntry.looksLikeVideo(): Boolean =
         name.isPlayableVideo() ||
             mimeType?.startsWith("video/", ignoreCase = true) == true ||
-            (!duration.isNullOrBlank() && !width.isNullOrBlank())
+            (!duration.isNullOrBlank() && !width.isNullOrBlank()) ||
+            // 名字完全没有扩展名、清单里也没记媒体信息的老条目（早先改名改掉了后缀）：
+            // 字幕和图片不会有这么大，按体积兜底，否则这类条目永远上不了墙
+            run {
+                val ext = name.substringAfterLast('.', "")
+                ext.isEmpty() && size >= 100L * 1024 * 1024
+            }
 
     private suspend fun syncVault(manifests: List<ScannedFile>, complete: Boolean = true) {
         val vault = vaultStore() ?: run {
@@ -491,6 +497,8 @@ class PosterWallState(
         val seen = HashSet<String>()
         val byCode = LinkedHashMap<String, MutableList<ScannedWorkFile>>()
         val dedupedSamples = mutableListOf<String>()
+        var noCode = 0
+        val noCodeSamples = mutableListOf<String>()
         for ((entry, folderId, _) in entries) {
             // 同一份内容被引用到多个目录只算一部。gcid 是内容哈希，缺了就按「同名同大小」
             // 退一步——不能只用 size：gcid 为空时 key 会退化成 ":123"，字节数碰巧相同的
@@ -506,7 +514,14 @@ class PosterWallState(
             }
             val stem = entry.name.substringBeforeLast('.')
             if (stem.isBlank()) continue
-            val code = matchAv(stem, allowLanguageSuffix = true)?.info?.code ?: stem
+            // 认不出番号时用文件名当 code：照样上墙，但用户按番号搜不到。改名把番号去掉的
+            // 条目就落在这里，日志里留样例，省得以后再从头查
+            val av = matchAv(stem, allowLanguageSuffix = true)
+            if (av == null) {
+                noCode++
+                if (noCodeSamples.size < 5) noCodeSamples += entry.name
+            }
+            val code = av?.info?.code ?: stem
             byCode.getOrPut(code) { mutableListOf() } += ScannedWorkFile(
                 fileId = entry.virtualId,
                 name = entry.name,
@@ -525,6 +540,8 @@ class PosterWallState(
             else if (entries.isNotEmpty()) append("，示例 ${entries.first().first.name}")
             // 被当重复丢掉的条目：同一内容引用到多处很常见，但也可能是哈希缺失时误判
             if (dedupedSamples.isNotEmpty()) append("，去重丢弃示例 ${dedupedSamples.joinToString()}")
+            // 认不出番号的条目：按文件名上墙，搜番号搜不到，改名去掉番号的多半在这里
+            if (noCode > 0) append("，无番号 $noCode 条（示例 ${noCodeSamples.joinToString()}）")
         }
         PikoLog.i(TAG, summary)
     }
