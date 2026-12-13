@@ -381,6 +381,19 @@ class PosterWallState(
      * 播放时按 gcid 借一份对象（见 LeasedFile）。同一份内容被引用到好几个目录时按 gcid + 大小去重，
      * 删除时再把各处条目一起抹掉（[removeVaultWork]）。
      */
+    /**
+     * 引用条目算不算视频：口径要与网盘文件一致，扩展名之外还认清单里记下的
+     * mimeType 与「时长 + 宽高」。
+     *
+     * 「以引用保存」允许重命名，存下来的名字可能丢了后缀（`SSIS-522` 而不是
+     * `SSIS-522.mp4`），也可能是不标准后缀（`.iso`、`.dat`）。只按扩展名判，
+     * 这些条目会被当成非视频丢掉——网盘页能正常播，海报墙上却没有。
+     */
+    private fun VaultEntry.looksLikeVideo(): Boolean =
+        name.isPlayableVideo() ||
+            mimeType?.startsWith("video/", ignoreCase = true) == true ||
+            (!duration.isNullOrBlank() && !width.isNullOrBlank())
+
     private suspend fun syncVault(manifests: List<ScannedFile>, complete: Boolean = true) {
         val vault = vaultStore() ?: run {
             PikoLog.w(TAG, "引用库：归档存储未就绪，跳过")
@@ -404,18 +417,26 @@ class PosterWallState(
                 }
                 VaultStore.winnerOf(group.map { it.file })?.let { it to folderId }
             }
-        PikoLog.i(TAG, "引用库：扫到清单 ${manifests.size} 份，按目录取胜出 ${winners.size} 份")
+        val skippedManifests = manifests.size - winners.size
+        PikoLog.i(
+            TAG,
+            "引用库：扫到清单 ${manifests.size} 份，按目录取胜出 ${winners.size} 份" +
+                // 输掉的清单多半是没写完的空壳，里面的条目这一轮就是拿不到，写进日志便于对账
+                if (skippedManifests > 0) "（$skippedManifests 份未写完或版本不合规）" else "",
+        )
         // 一次读四份清单：每份都是一次下载，串行读上千个目录会很慢
         val entries = mutableListOf<Triple<VaultEntry, String, String>>()
         var failed = 0
         var notArchived = 0
         var notVideo = 0
+        val notVideoSamples = mutableListOf<String>()
         for (batch in winners.chunked(4)) {
             // 每份清单各记各的统计，回到这里再汇总：并发协程里改外面的计数器不是好习惯
             val results = coroutineScope {
                 batch.map { (manifest, folderId) ->
                     async {
                         val stat = intArrayOf(0, 0, 0) // 读取失败 / 已取回 / 非视频
+                        val dropped = mutableListOf<String>()
                         val parsed = runCatching { vault.entriesIn(manifest) }
                             .onFailure {
                                 stat[0] = 1
@@ -426,31 +447,46 @@ class PosterWallState(
                             when {
                                 // 已取回的条目在网盘里有真实文件，扫描会收它，这里再来一份就重复了
                                 !entry.isArchived -> { stat[1]++; null }
-                                !entry.name.isPlayableVideo() -> { stat[2]++; null }
+                                !entry.looksLikeVideo() -> {
+                                    stat[2]++
+                                    if (dropped.size < 3) dropped += entry.name
+                                    null
+                                }
                                 else -> Triple(entry, folderId, manifest.name)
                             }
                         }
-                        usable to stat
+                        Triple(usable, stat, dropped)
                     }
                 }.awaitAll()
             }
-            for ((list, stat) in results) {
+            for ((list, stat, dropped) in results) {
                 entries += list
                 failed += stat[0]
                 notArchived += stat[1]
                 notVideo += stat[2]
+                notVideoSamples += dropped
             }
         }
         if (failed + notArchived + notVideo > 0) {
             PikoLog.i(
                 TAG,
-                "引用库：清单解析 ${entries.size} 条可用，丢弃 取回中 $notArchived / 非视频 $notVideo / 读取失败 $failed",
+                "引用库：清单解析 ${entries.size} 条可用，丢弃 取回中 $notArchived / 非视频 $notVideo / 读取失败 $failed" +
+                    // 被当非视频丢掉的留几个名字：以后有漏网的，看日志就知道是判定错还是真的不是视频
+                    if (notVideoSamples.isNotEmpty()) "，非视频示例 ${notVideoSamples.take(5).joinToString()}" else "",
             )
         }
         val seen = HashSet<String>()
         val byCode = LinkedHashMap<String, MutableList<ScannedWorkFile>>()
         for ((entry, folderId, _) in entries) {
-            if (!seen.add("${entry.gcid}:${entry.size}")) continue
+            // 同一份内容被引用到多个目录只算一部。gcid 是内容哈希，缺了就按「同名同大小」
+            // 退一步——不能只用 size：gcid 为空时 key 会退化成 ":123"，字节数碰巧相同的
+            // 两部不同视频会被当成重复，后者整部从墙上消失。
+            val dedupeKey = if (entry.gcid.isNotBlank()) {
+                "${entry.gcid}:${entry.size}"
+            } else {
+                "${entry.name}:${entry.size}"
+            }
+            if (!seen.add(dedupeKey)) continue
             val stem = entry.name.substringBeforeLast('.')
             if (stem.isBlank()) continue
             val code = matchAv(stem, allowLanguageSuffix = true)?.info?.code ?: stem
