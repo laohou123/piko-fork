@@ -275,7 +275,9 @@ class PosterWallState(
     }
 
     fun startScan() {
-        val (rootId, _) = rootFolder ?: return
+        val (rootId, rootName) = rootFolder ?: return
+        // 扫描范围写进日志：引用保存到根目录之外时，墙上永远看不到，先看这一行能省很多猜
+        PikoLog.i(TAG, "海报墙开始扫描：$rootName（$rootId）")
         scanJob?.cancel()
         enrichJob?.cancel()
         enriching = false
@@ -408,21 +410,32 @@ class PosterWallState(
         // 服务端回来的 parentId 不一定有值，扫描时记下的目录 ID 更可靠
         fun folderOf(item: ScannedFile) = item.folderId ?: item.file.parentId?.takeIf { it.isNotEmpty() }
         // 一个目录可能有历史上写下的好几份清单（旧版本、输掉的竞争），只有胜出的那份算数，
-        // 挨个读会把已经移除的条目又翻出来
+        // 挨个读会把已经移除的条目又翻出来。
+        // 但「胜出」不能只认服务端 COMPLETE：刚保存完的清单还在 PENDING，本机明明写过、
+        // 解析结果也缓存着，这时把本机可信 ID 传进去，否则那个目录的引用要等下次确认才上墙。
+        val trustedIds = vault.trustedManifestIds()
+        val withoutWinner = mutableListOf<String>()
         val winners = manifests.groupBy { folderOf(it) ?: "" }
             .mapNotNull { (folderId, group) ->
                 if (folderId.isEmpty()) {
                     PikoLog.w(TAG, "引用库：${group.size} 份清单认不出所在目录，跳过")
                     return@mapNotNull null
                 }
-                VaultStore.winnerOf(group.map { it.file })?.let { it to folderId }
+                val winner = VaultStore.winnerOf(group.map { it.file }, trustedIds)
+                if (winner == null) withoutWinner += group.first().path
+                winner?.let { it to folderId }
             }
         val skippedManifests = manifests.size - winners.size
         PikoLog.i(
             TAG,
             "引用库：扫到清单 ${manifests.size} 份，按目录取胜出 ${winners.size} 份" +
-                // 输掉的清单多半是没写完的空壳，里面的条目这一轮就是拿不到，写进日志便于对账
-                if (skippedManifests > 0) "（$skippedManifests 份未写完或版本不合规）" else "",
+                // 输掉的清单多半是没写完的空壳，里面的条目这一轮就是拿不到，把目录写进日志便于对账
+                if (skippedManifests > 0) {
+                    val sample = withoutWinner.take(3).joinToString { it }
+                    "（$skippedManifests 份未采用：$sample${if (withoutWinner.size > 3) " 等" else ""}）"
+                } else {
+                    ""
+                },
         )
         // 一次读四份清单：每份都是一次下载，串行读上千个目录会很慢
         val entries = mutableListOf<Triple<VaultEntry, String, String>>()
@@ -477,6 +490,7 @@ class PosterWallState(
         }
         val seen = HashSet<String>()
         val byCode = LinkedHashMap<String, MutableList<ScannedWorkFile>>()
+        val dedupedSamples = mutableListOf<String>()
         for ((entry, folderId, _) in entries) {
             // 同一份内容被引用到多个目录只算一部。gcid 是内容哈希，缺了就按「同名同大小」
             // 退一步——不能只用 size：gcid 为空时 key 会退化成 ":123"，字节数碰巧相同的
@@ -486,7 +500,10 @@ class PosterWallState(
             } else {
                 "${entry.name}:${entry.size}"
             }
-            if (!seen.add(dedupeKey)) continue
+            if (!seen.add(dedupeKey)) {
+                if (dedupedSamples.size < 5) dedupedSamples += entry.name
+                continue
+            }
             val stem = entry.name.substringBeforeLast('.')
             if (stem.isBlank()) continue
             val code = matchAv(stem, allowLanguageSuffix = true)?.info?.code ?: stem
@@ -501,14 +518,15 @@ class PosterWallState(
         }
         val works = byCode.map { (code, files) -> ScannedWork(code, files.sortedBy { it.name }) }
         store.saveVaultWorks(works, complete = complete)
-        PikoLog.i(
-            TAG,
-            "引用库：条目 ${entries.size} 条去重后 ${seen.size} 条，写入 ${works.size} 部（完整走完=$complete）" +
-                // 番号认错时刮削会整部落空，日志里留几个实际写进去的 code 方便对照
-                if (works.isNotEmpty()) "，番号示例 ${works.take(3).joinToString { it.code }}"
-                else if (entries.isNotEmpty()) "，示例 ${entries.first().first.name}"
-                else "",
-        )
+        val summary = buildString {
+            append("引用库：条目 ${entries.size} 条去重后 ${seen.size} 条，写入 ${works.size} 部（完整走完=$complete）")
+            // 番号认错时刮削会整部落空，日志里留几个实际写进去的 code 方便对照
+            if (works.isNotEmpty()) append("，番号示例 ${works.take(3).joinToString { it.code }}")
+            else if (entries.isNotEmpty()) append("，示例 ${entries.first().first.name}")
+            // 被当重复丢掉的条目：同一内容引用到多处很常见，但也可能是哈希缺失时误判
+            if (dedupedSamples.isNotEmpty()) append("，去重丢弃示例 ${dedupedSamples.joinToString()}")
+        }
+        PikoLog.i(TAG, summary)
     }
 
     /**

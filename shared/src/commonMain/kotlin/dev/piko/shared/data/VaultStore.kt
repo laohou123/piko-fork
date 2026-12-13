@@ -332,6 +332,15 @@ class VaultStore(
     private val causalMeta = MutableStateFlow<Map<String, ManifestCausalMeta>>(emptyMap())
     private val trustedPendingIds = MutableStateFlow(initialParsed.keys.toSet())
     val parsedFlow: StateFlow<Map<String, List<VaultEntry>>> = parsed.asStateFlow()
+
+    /**
+     * 本机写过、且解析结果已持久化的清单 ID。
+     *
+     * 服务端把清单标成 COMPLETE 有延迟（刚上传完、或上传中进程被杀后重启），这期间
+     * 只认 COMPLETE 的调用方会把整个目录的引用当成没有。取胜出清单时把它一并传进去，
+     * 本机写的清单就不必等那一步确认。
+     */
+    fun trustedManifestIds(): Set<String> = trustedPendingIds.value
     // 本实例各目录最后一次已确认写成的清单（id 与版本号），防止服务端列表可见性滞后时回退到空/旧基线
     private val lastCommittedByFolder = MutableStateFlow<Map<String, Pair<String, Int>>>(emptyMap())
     private val cacheLoaded = CompletableDeferred<Unit>()
