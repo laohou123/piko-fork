@@ -321,6 +321,16 @@ class PikoServices(
         backgroundScope.launch {
             workloadGovernor.awaitBackgroundSyncAllowed()
             workloadGovernor.awaitNoUrgentPlayback()
+            if (clientManager.currentClient.value != null) {
+                // 回到前台顺手看一下其它设备有没有新打的关键帧（只列一次目录，没变就不读文件）
+                launch {
+                    runCatching {
+                        io.github.nihildigit.pikpak.withApiPriority(io.github.nihildigit.pikpak.ApiRequestPriority.BACKGROUND) {
+                            keyframeMarks.syncAllMarksFromCloud()
+                        }
+                    }.logFailure(TAG, "Failed to sync keyframe marks on foreground")
+                }
+            }
             if (clientManager.currentClient.value != null && preferences.settingsSyncFlow.first()) {
                 io.github.nihildigit.pikpak.withApiPriority(io.github.nihildigit.pikpak.ApiRequestPriority.BACKGROUND) {
                     pinnedTabSync.syncNow()
@@ -722,6 +732,12 @@ class PikoServices(
                     driveRepository.durableStore?.readyState?.first { it?.account == client.account }
                     // 触发惰性会话实例化，使未进入任务页/网盘页时服务端解压恢复亦能随账号就绪启动
                     withContext(Dispatchers.Main.immediate) { archiveExtractSession }
+                    // 启动时增量检查网盘里的关键帧备份（只读变了的 json 时间点，不下图），
+                    // 其它设备新打的点直接合并进本机，「随机关键帧」不用先点进详情页也能用
+                    launch {
+                        runCatching { keyframeMarks.syncAllMarksFromCloud() }
+                            .logFailure(TAG, "Failed to sync keyframe marks on launch")
+                    }
                     val pendingInstantJobs = driveRepository.workJournal
                         ?.loadInProgressInstantSaveJobs(client.account)
                         .orEmpty()

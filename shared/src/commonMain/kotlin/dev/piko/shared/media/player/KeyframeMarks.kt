@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -50,6 +51,9 @@ class KeyframeMarkStore(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val mutex = Mutex()
+    /** 首次全量拉取单独串行：启动任务和点「随机关键帧」可能同时来。 */
+    private val syncMutex = Mutex()
+    private var lastCloudSyncAtMillis = 0L
     private val flows = mutableMapOf<String, MutableStateFlow<List<KeyframeMark>>>()
     private val loaded = mutableSetOf<String>()
 
@@ -244,6 +248,93 @@ class KeyframeMarkStore(
         }
     }
 
+    /**
+     * 增量同步网盘 `.piko-marks/` 里其它设备打的标记时间点（不下载缩略图）。
+     *
+     * 每次只列一次目录，记下每个备份文件名对应的云端文件 id；只有文件 id 变了的那些
+     * 才重新读 json（PikPak 不能覆盖上传，动过就会换新文件 id）。没变就零读取，
+     * 所以启动、回到前台都能跑；换新手机/平板第一次跑会把全部备份读一遍。
+     *
+     * 合并结果落本机但不回推云端；缩略图仍等打开该片子的详情页/播放页时由备份的 pull 补。
+     * 返回是否列目录成功（失败不记状态，下次会重试）。[minIntervalMillis] > 0 时，
+     * 距上次成功同步不足该间隔就直接跳过（点「随机关键帧」时避免每次点都发请求）。
+     */
+    suspend fun syncAllMarksFromCloud(minIntervalMillis: Long = 0L): Boolean {
+        val backing = backup ?: return false
+        return syncMutex.withLock {
+            val stamp = Clock.System.now().toEpochMilliseconds()
+            if (minIntervalMillis > 0L && stamp - lastCloudSyncAtMillis in 0 until minIntervalMillis) {
+                return@withLock true
+            }
+            val files = withContext(Dispatchers.Default) {
+                runCatching { backing.listMarkFiles() }.getOrNull()
+            } ?: return@withLock false
+            val grouped = files.groupBy { it.name }
+            val known = runCatching {
+                preferences.getRawSlot(CLOUD_STATE_KEY)?.let {
+                    json.decodeFromString<Map<String, String>>(it)
+                }
+            }.getOrNull().orEmpty()
+            val next = known.toMutableMap()
+            next.keys.retainAll(grouped.keys)
+            var changed = 0
+            for ((name, backups) in grouped) {
+                val fingerprint = backups.map { it.fileId }.sorted().joinToString(",")
+                if (known[name] == fingerprint) continue
+                val parsed = withContext(Dispatchers.Default) {
+                    backups.map { file -> runCatching { backing.readMarkFile(file.fileId) }.getOrNull() }
+                }
+                // 有一份没读成功就先不记指纹，整组留到下次重试
+                if (parsed.any { it == null }) continue
+                val byKey = LinkedHashMap<String, KeyframeBackupFile>()
+                for (file in parsed.filterNotNull()) {
+                    if (file.fileId.isBlank()) continue
+                    val previous = byKey[file.fileId]
+                    byKey[file.fileId] = if (previous == null) {
+                        file
+                    } else {
+                        // 同名多份（上次传新还没删旧/多设备同时写）：按时间点合并
+                        previous.copy(
+                            marks = mergeKeyframeMarks(
+                                listOf(previous.marks, file.marks),
+                                MERGE_WINDOW_MILLIS,
+                            ),
+                        )
+                    }
+                }
+                for ((mediaKey, file) in byKey) {
+                    if (file.marks.isEmpty()) continue
+                    mergeRemoteMarkFile(mediaKey, file)
+                    backing.noteRemote(listOf(mediaKey))
+                }
+                next[name] = fingerprint
+                changed++
+                PikoLog.d(TAG, "关键帧同步 $name keys=${byKey.size} changed=$changed")
+            }
+            if (next != known) {
+                val snapshot: Map<String, String> = next
+                runCatching { preferences.setRawSlot(CLOUD_STATE_KEY, json.encodeToString(snapshot)) }
+                    .onFailure { PikoLog.w(TAG, "关键帧同步状态写入失败", it) }
+            }
+            lastCloudSyncAtMillis = stamp
+            if (changed > 0) PikoLog.i(TAG, "关键帧增量同步完成 changed=$changed")
+            true
+        }
+    }
+
+    /** 把云端一份备份并进本地（只改本地，不回推云端）。 */
+    private suspend fun mergeRemoteMarkFile(mediaKey: String, file: KeyframeBackupFile) {
+        val alias = file.gcid?.takeIf { it.isNotBlank() && it != mediaKey }
+        mutex.withLock {
+            val aliases = (aliasesOf[mediaKey].orEmpty() + listOfNotNull(alias)).distinct()
+            aliasesOf[mediaKey] = aliases
+            val local = readSlotsLocked(listOf(mediaKey) + aliases)
+            val merged = mergeMarks(listOf(local, file.marks))
+            loaded += mediaKey
+            writeLocked(mediaKey, merged, push = false)
+        }
+    }
+
     /** 拉一次云端并把缺的并进本地；本地有云端没有的保持不动（下次打点会一起传上去）。 */
     private suspend fun syncRemote(mediaKey: String, gcid: String?) {
         val backing = backup ?: return
@@ -292,6 +383,8 @@ class KeyframeMarkStore(
         const val MERGE_WINDOW_MILLIS = 1500L
         /** 有标记的媒体标识清单。 */
         private const val INDEX_KEY = "player.keyframes.index.v1"
+        /** 每个备份文件名上次见到的云端文件 id 集合（增量同步只看变了的）。 */
+        private const val CLOUD_STATE_KEY = "player.keyframes.cloudState.v1"
     }
 }
 

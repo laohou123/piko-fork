@@ -21,6 +21,10 @@ interface KeyframeBackupIo {
     /** 确认某个目录存在（[parentId] 为 null 表示网盘根目录），返回目录 id；没登录、没网、权限不足返回 null。 */
     suspend fun ensureFolder(parentId: String?, name: String): String?
 
+    /** 只找已经存在的目录，不新建；列目录失败时抛出，目录不存在返回 null。 */
+    suspend fun findFolder(parentId: String?, name: String): String?
+
+    /** 列目录；失败时抛出，让调用方能区分「空目录」和「没列成功」。 */
     suspend fun list(folderId: String): List<KeyframeCloudFile>
 
     suspend fun read(fileId: String): ByteArray
@@ -142,6 +146,41 @@ class KeyframeBackup(
         } finally {
             mutex.withLock { pullsInFlight -= mediaKey }
         }
+    }
+
+    /**
+     * 列出 `.piko-marks/` 里所有备份 json（`kf-*.json`），不下缩略图。
+     *
+     * 返回 null 表示这次没列成功（未登录、断网、列目录失败），调用方下次再试；
+     * 空 list 表示云端确实还没有备份（不会为了读而新建目录）。
+     */
+    internal suspend fun listMarkFiles(): List<KeyframeCloudFile>? {
+        val api = io() ?: return null
+        val dir = runCatching { existingFolder(api) }.getOrElse {
+            PikoLog.w(TAG, "标记备份查找目录失败", it)
+            return null
+        } ?: return emptyList()
+        return runCatching { api.list(dir) }.getOrElse {
+            PikoLog.w(TAG, "标记备份列目录失败", it)
+            return null
+        }.filter { it.name.startsWith("kf-") && it.name.endsWith(".json") }
+    }
+
+    /** 读一份备份 json；文件不在或解析失败返回 null。 */
+    internal suspend fun readMarkFile(fileId: String): KeyframeBackupFile? {
+        val api = io() ?: return null
+        return runCatching {
+            json.decodeFromString<KeyframeBackupFile>(api.read(fileId).decodeToString())
+        }.getOrElse {
+            PikoLog.w(TAG, "标记备份解析失败 file=$fileId", it)
+            null
+        }
+    }
+
+    /** 这些片子云端已有备份：记一笔，避免之后误判成本地有、云端没有而重新补传。 */
+    internal suspend fun noteRemote(mediaKeys: Collection<String>) {
+        if (mediaKeys.isEmpty()) return
+        mutex.withLock { mediaKeys.forEach { uploaded.putIfAbsent(it, REMOTE_MARK) } }
     }
 
     /** 这部片子是否已经跟云端对齐过（传过或拉过）。用来决定要不要补传本地旧数据。 */
@@ -277,6 +316,11 @@ class KeyframeBackup(
     private suspend fun folder(api: KeyframeBackupIo): String? {
         folderId?.let { return it }
         return api.ensureFolder(null, FOLDER_NAME)?.also { folderId = it }
+    }
+
+    private suspend fun existingFolder(api: KeyframeBackupIo): String? {
+        folderId?.let { return it }
+        return api.findFolder(null, FOLDER_NAME)?.also { folderId = it }
     }
 
     private suspend fun thumbsFolder(api: KeyframeBackupIo): String? {

@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 「随机关键帧」连播：海报墙顶栏那个按钮点下去，从库里随便挑一个关键帧开播，
@@ -20,7 +21,8 @@ import kotlinx.coroutines.sync.withLock
  * 每次尽力换一部片子，只有库里真只有一部时才允许连续同片。
  *
  * 挑片走两段：先用本地索引拿到「有标记的文件 id」，再一次查库把这些文件的文件名拿到。
- * 全程只读本地，不发任何网络请求——划一下就要出画面，不能等云端。
+ * 挑片本身只读本地——划一下就要出画面，不能等云端；只在点按钮进入时（距上次超过一分钟）
+ * 顺手做一次增量检查，把其它设备新打的点拉进来。
  */
 class RandomKeyframes(
     private val marks: KeyframeMarkStore,
@@ -79,6 +81,9 @@ class RandomKeyframes(
         _canGoBack.value = false
         hintShown = false
         current = null
+        // 启动或回前台时的增量同步可能还没完成（或当时没网），点按钮时补一次；
+        // 一分钟内刚同步过会直接跳过，最多等 8 秒，拉不到不拖住按钮
+        withTimeoutOrNull(8_000L) { marks.syncAllMarksFromCloud(minIntervalMillis = 60_000L) }
         val pick = pickNext()
         current = pick
         isActive = pick != null

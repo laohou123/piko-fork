@@ -15,8 +15,12 @@ fun PikoDriveRepository.keyframeBackupIo(): KeyframeBackupIo {
         override suspend fun ensureFolder(parentId: String?, name: String): String? =
             repository.createOrClaimFolder(parentId.orEmpty(), name).getOrNull()?.first
 
+        override suspend fun findFolder(parentId: String?, name: String): String? =
+            repository.listAllFiles(parentId.orEmpty()).getOrThrow()
+                .firstOrNull { it.isFolder && it.name == name && !it.trashed }?.id
+
         override suspend fun list(folderId: String): List<KeyframeCloudFile> =
-            repository.listAllFiles(folderId).getOrElse { emptyList() }
+            repository.listAllFiles(folderId).getOrThrow()
                 .filterNot { it.isFolder }
                 .map { KeyframeCloudFile(fileId = it.id, name = it.name) }
 
