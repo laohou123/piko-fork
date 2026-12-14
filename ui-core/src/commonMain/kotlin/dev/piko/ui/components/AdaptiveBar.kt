@@ -70,6 +70,8 @@ fun iconBarItem(
     /** 做不了时按钮变灰；收进「更多」后不列出。 */
     enabled: Boolean = true,
     key: String = label,
+    /** 触控区收到 40dp：一行按钮多、又想要紧凑时用，见 [TooltipIconButton]。 */
+    dense: Boolean = false,
 ): BarItem = BarItem(
     key = key,
     priority = priority,
@@ -81,6 +83,7 @@ fun iconBarItem(
         onClick = onClick,
         shortcut = shortcut,
         enabled = enabled,
+        dense = dense,
         tint = when {
             !enabled -> MaterialTheme.colorScheme.onSurfaceVariant
             destructive -> MaterialTheme.colorScheme.error

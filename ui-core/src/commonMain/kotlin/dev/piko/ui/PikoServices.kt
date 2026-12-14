@@ -525,6 +525,19 @@ class PikoServices(
     }
 
     /**
+     * 「随机关键帧」连播：海报墙顶栏按钮触发，从库里随机抽一个关键帧开播，
+     * 从那一点放到片尾，播完接下一段。随机单位是标记本身，一部片打了多个点就有多次机会。
+     *
+     * 用 lazy：它要读海报墙的库，而 [libraryStore] 在上面才初始化。
+     */
+    val randomKeyframes: dev.piko.ui.random.RandomKeyframes by lazy {
+        dev.piko.ui.random.RandomKeyframes(
+            marks = keyframeMarks,
+            files = { libraryStore?.allFiles().orEmpty() },
+        )
+    }
+
+    /**
      * 译名与收藏（作品/演员/标签）随账号同步到网盘 `.piko/library-*.json`。
      * 单独一份：它们是库数据，体积随作品数长，不该跟着改设置一起重传。
      */

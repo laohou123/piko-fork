@@ -400,6 +400,19 @@ class PlayerScreenState(
     val previousEntry by derivedStateOf { sectionGroups.getOrNull(groupIndex - 1)?.takeIf { groupIndex > 0 }?.let(::preferredIn) }
     val nextEntry by derivedStateOf { sectionGroups.getOrNull(groupIndex + 1)?.takeIf { groupIndex >= 0 }?.let(::preferredIn) }
 
+    /**
+     * 由外层接管片尾：置真后播到最后一帧不再自动跳到同作品下一集，
+     * 只把 [endSignal] 推一格，让调用方决定接什么（「随机关键帧」连播据此换下一段）。
+     */
+    var holdOnEnd: Boolean = false
+
+    /**
+     * 本集播到片尾的次数。只在 [holdOnEnd] 时推进，换片后由新的状态实例重新计。
+     * 用计数而不是布尔：同一部里往回拖再看一遍片尾，也得能再报一次。
+     */
+    var endSignal by mutableIntStateOf(0)
+        private set
+
     private fun preferredIn(group: List<PlaylistEntry>): PlaylistEntry = preferredVersion(group, currentEntry?.versionLabel)
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
@@ -1448,7 +1461,12 @@ class PlayerScreenState(
                         client = sessionClient,
                     )
                 }
-                nextEntry?.let(::playEntry)
+                if (holdOnEnd) {
+                    // 连播把片尾交回外层：同一作品还有下一集也不跳，等外层决定换哪一段
+                    endSignal++
+                } else {
+                    nextEntry?.let(::playEntry)
+                }
             }
 
             is PlaybackBackendEvent.Error -> onPlaybackError(event.detail)

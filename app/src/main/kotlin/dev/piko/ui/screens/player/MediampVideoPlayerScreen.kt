@@ -104,7 +104,8 @@ fun MediampVideoPlayerScreen(
 
     var siblingVideos by remember(initialFileId) { mutableStateOf<List<FileStat>>(emptyList()) }
 
-    val preferences = LocalPikoServices.current.preferences
+    val services = LocalPikoServices.current
+    val preferences = services.preferences
     val backend = remember(initialFileId) {
         // 启动时已预热内存偏好快照，无锁直取，不在组合首帧阻塞主线程
         val snapshot = preferences.currentSnapshot
@@ -137,9 +138,11 @@ fun MediampVideoPlayerScreen(
             onPersistAiSubtitleOnDemand = { preferences.setAiSubtitleOnDemand(it) },
             initialAiSubtitleSavedSeconds = preferences.currentSnapshot.aiSubtitleSavedSeconds,
             onAddAiSubtitleSavedSeconds = { preferences.addAiSubtitleSavedSeconds(it) },
-        )
+        ).also { created ->
+            // 连播中开出来的这一段：片尾交回连播去换段，别自己跳同作品的下一集
+            if (services.randomKeyframes.isPlaying(initialFileId)) created.holdOnEnd = true
+        }
     }
-    val services = LocalPikoServices.current
     // 在线搜字幕：下载到当前视频所在的网盘目录，之后从「网盘字幕」挂上。本地播放没有网盘目录
     val currentVideoFolderId = siblingVideos.find { it.id == state.fileId }?.parentId
     // 作品收藏（与海报墙收藏夹同一份数据）：按文件名认番号，认不出就不给入口
@@ -567,6 +570,31 @@ fun MediampVideoPlayerScreen(
         keyframeMediaKey?.let { services.keyframeMarks.ensureLoaded(it, keyframeAliases) }
     }
 
+    // 「随机关键帧」连播：上下划直接换段（信息流那种手感），实际播满五分钟也自动换。
+    // 划与计时是两条路：划走之后这一部会被整页重建，计时自然重来。
+    val randomActive by services.randomKeyframes.activeFlow.collectAsState()
+    val randomCanGoBack by services.randomKeyframes.canGoBack.collectAsState()
+    // 进连播第一段时提一句怎么翻。放在换片之后不重复弹：连刷十几段每段都闪一次太吵
+    LaunchedEffect(state.fileId) {
+        val random = services.randomKeyframes
+        if (randomActive && !random.hintShown) {
+            random.hintShown = true
+            snackbarHostState.showSnackbar("随机关键帧：上滑下一段，下滑回上一段")
+        }
+    }
+
+    // 「随机关键帧」连播：这一段从标记点起播，一路放到片尾，播完自动接下一段。
+    // 片尾信号由 PlayerScreenState 交回（holdOnEnd + endSignal），这里只负责去要下一个目标：
+    // 不再有「播满五分钟」的硬切，一段就是完整的一段。
+    LaunchedEffect(state.fileId, state.endSignal) {
+        if (state.endSignal <= 0) return@LaunchedEffect
+        val random = services.randomKeyframes
+        if (!random.isPlaying(state.fileId)) return@LaunchedEffect
+        if (random.advance() == null) {
+            snackbarHostState.showSnackbar(noMoreKeyframesHint())
+        }
+    }
+
     CompositionLocalProvider(
         LocalPlayerLayoutPrefs provides playerLayoutPrefs,
         LocalKeyframeImageStore provides keyframeImageStore,
@@ -675,10 +703,29 @@ fun MediampVideoPlayerScreen(
                     isLandscapeVideo = state.isLandscapeVideo,
                     playlist = state.playlist,
                     currentFileId = state.fileId,
-                    hasPrevious = state.previousEntry != null,
-                    hasNext = state.nextEntry != null,
-                    onPrevious = state::playPrevious,
-                    onNext = state::playNext,
+                    // 随机连播时纵划换成「上一段/下一段关键帧」；平时仍是同一作品的上下集
+                    hasPrevious = (randomActive && randomCanGoBack) || state.previousEntry != null,
+                    hasNext = randomActive || state.nextEntry != null,
+                    onPrevious = {
+                        if (randomActive) {
+                            scope.launch { services.randomKeyframes.goBack() }
+                        } else {
+                            state.playPrevious()
+                        }
+                    },
+                    onNext = {
+                        if (randomActive) {
+                            scope.launch {
+                                if (services.randomKeyframes.advance() == null) {
+                                    snackbarHostState.showSnackbar(noMoreKeyframesHint())
+                                }
+                            }
+                        } else {
+                            state.playNext()
+                        }
+                    },
+                    // 连播时整屏竖划都用来换段（左右两侧仍是亮度音量）
+                    feedSwipe = randomActive,
                     onSelectEntry = state::playEntry,
                     hideEpisodeThumbnails = isSpoilerBlurEnabled,
                     seekStepSeconds = seekStepSeconds,
@@ -840,6 +887,15 @@ private fun copySubtitleToCache(context: Context, uri: Uri): LocalSubtitle {
 
 private const val MEDIA_CHANNEL_ID = "piko_media_playback"
 private const val MEDIA_NOTIFICATION_ID = 9528
+
+/** 「随机关键帧」连播：库里再没有别的标记可换了。 */
+private fun noMoreKeyframesHint(): String = tr(
+    "没有别的关键帧了，这一段播完就停",
+    "No other keyframes left; this segment is the last one",
+    "他のキーフレームはありません。この区間で最後です",
+    "다른 키프레임이 없습니다. 이 구간이 마지막입니다",
+    "沒有其他關鍵影格了，這一段播完就停",
+)
 
 /**
  * 这个文件已下载到本地的完整副本，没有则为 null。

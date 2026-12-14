@@ -201,6 +201,8 @@ internal fun MainHomeContent(
     onPlayVideo: (FileStat, List<FileStat>) -> Unit,
     onOpenDocument: (FileStat) -> Unit = {},
     onPlayLocal: (String, String, String?) -> Unit,
+    /** 同 [onPlayLocal]，但带着起始时间：随机关键帧要从中途开播。 */
+    onPlayLocalAt: (String, String, String?, Long) -> Unit,
     onRevealById: (String) -> Unit,
     onOpenCloudFile: suspend (String, String) -> Boolean,
     onOpenTransfers: () -> Unit,
@@ -300,6 +302,9 @@ internal fun MainHomeContent(
                         PosterWallScreen(
                             onOpenWork = onOpenPosterWork,
                             onBackClick = null,
+                            onPlayKeyframe = { pick ->
+                                onPlayLocalAt(pick.fileId, pick.fileName, null, pick.positionMillis)
+                            },
                             // 主标签页压在栈底，返回键先收它的搜索框
                             handleBackForSearch = true,
                         )

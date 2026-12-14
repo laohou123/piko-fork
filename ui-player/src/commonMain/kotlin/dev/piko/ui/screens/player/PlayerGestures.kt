@@ -129,6 +129,8 @@ internal fun PlayerGestureLayer(
     gestureConfig: PlayerGestureConfig,
     canPrevious: Boolean,
     canNext: Boolean,
+    /** 中间那块竖划也算「上／下一集」。随机连播时开着它，整屏上滑都能换段。 */
+    centerSwipeToEpisode: Boolean = false,
     onGestureChange: (PlayerGesture?) -> Unit,
     onToggleControls: () -> Unit,
     onSeekTo: (Long) -> Unit,
@@ -170,6 +172,7 @@ internal fun PlayerGestureLayer(
     val currentSpeedSupported by rememberUpdatedState(speedSupported)
     val currentCanPrevious by rememberUpdatedState(canPrevious)
     val currentCanNext by rememberUpdatedState(canNext)
+    val currentCenterSwipe by rememberUpdatedState(centerSwipeToEpisode)
     val currentSupportsZoom by rememberUpdatedState(supportsVideoZoom)
     val currentVideoZoomUsesCroppedSurface by rememberUpdatedState(videoZoomUsesCroppedSurface)
     val currentVideoZoomProvider by rememberUpdatedState(videoZoomProvider)
@@ -510,6 +513,16 @@ internal fun PlayerGestureLayer(
                         } else if (horizontal) {
                             if (currentGestures.swipeSeekEnabled && duration > 0L) {
                                 PlayerGesture.Seek(readPosition(), 0L, cancelled = false)
+                            } else {
+                                null
+                            }
+                        } else if (currentCenterSwipe) {
+                            // 信息流连播：竖划就是「上滑下一段 / 下滑回上一段」，**整屏都算**。
+                            // 默认分区是左右各 40% 管亮度音量、中间只剩 20%，按那个分区来划几乎总是
+                            // 调到亮度或音量，翻页等于没做——所以连播时直接绕开分区。
+                            // 要调亮度音量就用系统音量键、下拉通知栏，或者退出连播回到普通播放。
+                            if (currentCanPrevious || currentCanNext) {
+                                PlayerGesture.EpisodeSwipe(direction = 0, armed = false)
                             } else {
                                 null
                             }

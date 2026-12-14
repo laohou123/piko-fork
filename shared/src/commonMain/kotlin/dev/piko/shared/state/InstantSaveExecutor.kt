@@ -13,6 +13,7 @@ import dev.piko.shared.util.withPikoLock
 import dev.piko.shared.work.DurableInstantItem
 import dev.piko.shared.work.DurableInstantSaveJobPayload
 import dev.piko.shared.work.WorkJobStatus
+import io.github.nihildigit.pikpak.InstantContentUnavailableException
 import io.github.nihildigit.pikpak.PikPakClient
 import io.github.nihildigit.pikpak.PikPakException
 import io.github.nihildigit.pikpak.ResolvedFile
@@ -372,6 +373,9 @@ internal class InstantSaveExecutor(
     }
 
     private fun isTransientSaveFailure(error: Throwable): Boolean = when (error) {
+        // 「服务器上没有这份内容的完整 hash」是确定性结果，再试也不会变：只能真上传或走离线任务。
+        // 把它当暂时故障会让 journal 一直停在 IN_PROGRESS，每次启动自动恢复重试，任务列表里永远挂着一条失败
+        is InstantContentUnavailableException -> false
         is IOException -> true
         is PikPakException -> {
             val code = error.httpStatus ?: 0

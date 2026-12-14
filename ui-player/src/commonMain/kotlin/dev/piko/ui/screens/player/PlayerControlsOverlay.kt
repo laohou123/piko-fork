@@ -143,6 +143,11 @@ fun MobilePlayerControls(
     hasNext: Boolean = false,
     onPrevious: () -> Unit = {},
     onNext: () -> Unit = {},
+    /**
+     * 随机关键帧连播时为 true：屏幕中间那块竖划也当作「上／下一段」。
+     * 平时中间留空（只用左右两侧调亮度音量），这里不改用户的布局设置。
+     */
+    feedSwipe: Boolean = false,
     onSelectEntry: (PlaylistEntry) -> Unit = {},
     hideEpisodeThumbnails: Boolean = false,
     audioTracks: List<MediaTrack> = emptyList(),
@@ -537,6 +542,7 @@ fun MobilePlayerControls(
                 gestureConfig = layoutPrefs.gestures,
                 canPrevious = hasPrevious,
                 canNext = hasNext,
+                centerSwipeToEpisode = feedSwipe,
                 onGestureChange = { ui.activeGesture = it },
                 onToggleControls = {
                     if (pointerSource.isTouchLike) {
@@ -883,6 +889,7 @@ fun MobilePlayerControls(
                 armed = activeEpisodeSwipe?.armed == true,
                 available = if ((activeEpisodeSwipe?.direction ?: 1) > 0) hasNext else hasPrevious,
                 showBackground = showIndicatorBackground,
+                feedMode = feedSwipe,
                 modifier = Modifier
                     .align(hudAlignment)
                     .windowInsetsPadding(WindowInsets.safeDrawing)

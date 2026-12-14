@@ -45,6 +45,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -810,6 +811,9 @@ fun PikoMainScaffold(
                                             onPlayVideo = { file, playlist -> nav.playVideo(file, playlist) },
                                             onOpenDocument = nav::openDocument,
                                             onPlayLocal = nav::playLocal,
+                                            onPlayLocalAt = { fileId, fileName, localPath, startMillis ->
+                                                nav.playLocal(fileId, fileName, localPath, startMillis)
+                                            },
                                             onRevealById = { id -> coroutineScope.launch { nav.revealInDrive(id) } },
                                             onOpenCloudFile = { fileId, _ -> nav.revealInDrive(fileId) },
                                             onOpenTransfers = nav::openTransfers,
@@ -990,7 +994,34 @@ fun PikoMainScaffold(
                                         )
                                     }
                                     entry<Screen.VideoPlayer> { screen ->
-                                        (videoPlayer as? VideoPlayerHost.InApp)?.content?.invoke(screen, nav::popBack)
+                                        val host = videoPlayer as? VideoPlayerHost.InApp
+                                        if (host != null) {
+                                            // 「随机关键帧」连播时，一段播完会收到下一个目标：就地换成那部片子。
+                                            // 只要换片就整页重建——播放器状态、字幕轨道、缓存都该跟着换，
+                                            // 复用上一个视频的实例会串台。
+                                            var playing by remember(screen) { mutableStateOf(screen) }
+                                            // 不管从哪条路离开播放页（返回键、系统返回、换页），连播都该结束：
+                                            // 留着的话，下次从详情页打开同一个文件也会被当成连播的一段，片尾被切走
+                                            DisposableEffect(host) {
+                                                onDispose { services.randomKeyframes.stop() }
+                                            }
+                                            LaunchedEffect(host) {
+                                                services.randomKeyframes.picks.collect { pick ->
+                                                    playing = Screen.VideoPlayer(
+                                                        fileId = pick.fileId,
+                                                        fileName = pick.fileName,
+                                                        startMillis = pick.positionMillis,
+                                                    )
+                                                }
+                                            }
+                                            key(playing.fileId, playing.startMillis) {
+                                                host.content.invoke(playing) {
+                                                    // 退出播放页即散场，回来不会再自动换片
+                                                    services.randomKeyframes.stop()
+                                                    nav.popBack()
+                                                }
+                                            }
+                                        }
                                     }
                                     entry<Screen.DocumentReader> { screen ->
                                         val isLocal = !screen.localPath.isNullOrBlank() || LocalLocation.isLocal(screen.fileId)

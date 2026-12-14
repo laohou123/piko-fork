@@ -557,6 +557,8 @@ internal fun EpisodeSwipeHud(
     armed: Boolean,
     available: Boolean,
     showBackground: Boolean = true,
+    /** 随机连播（信息流）时为 true：翻的不是「下一集」，改成「下一段」。 */
+    feedMode: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val retainedDir = remember { mutableStateOf(direction) }
@@ -591,7 +593,19 @@ internal fun EpisodeSwipeHud(
             shownArmed -> Res.string.player_gesture_episode_release_previous
             else -> Res.string.player_gesture_episode_swipe_down
         }
-        val label = stringResource(labelRes)
+        // 连播里翻的是关键帧段落，不是剧集：文案跟着换，否则用户会以为在上下一集
+        val label = if (feedMode) {
+            when {
+                isNext && !shownAvailable -> tr("没有下一段了", "No more segments", "次のセグメントはありません", "다음 구간이 없습니다", "沒有下一段了")
+                isNext && shownArmed -> tr("松手看下一段", "Release for the next segment", "離すと次のセグメント", "놓으면 다음 구간", "放手看下一段")
+                isNext -> tr("上滑看下一段", "Swipe up for the next segment", "上スワイプで次のセグメント", "위로 밀면 다음 구간", "上滑看下一段")
+                !shownAvailable -> tr("没有上一段了", "No previous segment", "前のセグメントはありません", "이전 구간이 없습니다", "沒有上一段了")
+                shownArmed -> tr("松手回上一段", "Release to go back", "離すと前のセグメント", "놓으면 이전 구간", "放手回上一段")
+                else -> tr("下滑回上一段", "Swipe down to go back", "下スワイプで前のセグメント", "아래로 밀면 이전 구간", "下滑回上一段")
+            }
+        } else {
+            stringResource(labelRes)
+        }
         val textStyle = MaterialTheme.typography.labelMedium.let {
             if (showBackground) it else it.copy(shadow = PlayerTextShadow)
         }

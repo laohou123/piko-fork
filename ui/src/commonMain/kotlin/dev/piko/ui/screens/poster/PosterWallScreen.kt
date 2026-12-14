@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Shuffle
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.Tune
@@ -101,6 +102,7 @@ import dev.piko.ui.components.PikoSheet
 import dev.piko.ui.components.PikoTopBar
 import dev.piko.ui.components.TooltipIconButton
 import dev.piko.ui.components.iconBarItem
+import dev.piko.ui.random.RandomKeyframes
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
@@ -116,6 +118,8 @@ import kotlinx.coroutines.launch
 fun PosterWallScreen(
     onOpenWork: (String) -> Unit,
     onBackClick: (() -> Unit)?,
+    /** 顶栏「随机关键帧」抽中一个点后，从这里带着起始时间去开播。 */
+    onPlayKeyframe: (RandomKeyframes.Pick) -> Unit,
     /**
      * 返回键先收搜索框：只有海报墙自己就是当前页时才接（主标签页），
      * 从详情页压进来的那一页返回应该回上一页，不能在这里被截走。
@@ -175,7 +179,9 @@ fun PosterWallScreen(
         state.messages.collect { snackbarHostState.showSnackbar(it, withDismissAction = true) }
     }
 
-    // 顶栏动作提到外面：手机用 PikoTopBar 展示，宽窗口（外框模式）的岛页眉也用同一份
+    // 顶栏动作提到外面：手机用 PikoTopBar 展示，宽窗口（外框模式）的岛页眉也用同一份。
+    // 这一排有五个按钮，标题一挤就只剩右边一点点地方，所以统一用紧凑尺寸（40dp 触控区），
+    // 五个并排比标准尺寸省出四十多个 dp。
     val topBarActions = listOf(
         // 再点一次收起：之前只会打开，想把搜索框收起来只能去点框里的 X
         iconBarItem(
@@ -183,10 +189,28 @@ fun PosterWallScreen(
             if (state.searchActive) "收起搜索" else "搜索影片",
             onClick = { state.setSearchOpen(!state.searchActive) },
             priority = 2,
+            dense = true,
         ),
-        iconBarItem(Icons.Outlined.FolderOpen, "扫描目录", onClick = { showScrapeDialog = true }, priority = 1),
-        iconBarItem(Icons.Outlined.AutoAwesome, "补刮元数据", priority = 1, enabled = !state.enriching, onClick = { state.enrich() }),
-        iconBarItem(Icons.Outlined.Refresh, "重新扫描", priority = 0, enabled = state.phase != PosterWallState.Phase.SCANNING, onClick = { state.startScan() }),
+        // 随机连播：从库里随手指一个关键帧开播，之后上下划换段（见 RandomKeyframes）
+        iconBarItem(
+            Icons.Outlined.Shuffle,
+            "随机关键帧",
+            priority = 2,
+            dense = true,
+            onClick = {
+                scope.launch {
+                    val pick = services.randomKeyframes.start()
+                    if (pick == null) {
+                        snackbarHostState.showSnackbar("还没有关键帧：播放时点画面左侧的按钮，长按就能在当前画面打点")
+                    } else {
+                        onPlayKeyframe(pick)
+                    }
+                }
+            },
+        ),
+        iconBarItem(Icons.Outlined.FolderOpen, "扫描目录", onClick = { showScrapeDialog = true }, priority = 1, dense = true),
+        iconBarItem(Icons.Outlined.AutoAwesome, "补刮元数据", priority = 1, enabled = !state.enriching, onClick = { state.enrich() }, dense = true),
+        iconBarItem(Icons.Outlined.Refresh, "重新扫描", priority = 0, enabled = state.phase != PosterWallState.Phase.SCANNING, onClick = { state.startScan() }, dense = true),
     )
 
     PikoScaffold(

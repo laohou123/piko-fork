@@ -56,6 +56,9 @@ class KeyframeMarkStore(
     /** 主标识 → 同一部片子的其它标识（通常只有一个 gcid）。 */
     private val aliasesOf = mutableMapOf<String, List<String>>()
 
+    /** 有标记的媒体标识清单（含别名），首次读盘后缓存在这里。 */
+    private var indexKeys: Set<String>? = null
+
     /** 有图从云端补下来时加一，界面拿它当 key 重新读缩略图。 */
     private val _imageRevision = MutableStateFlow(0)
     val imageRevision: StateFlow<Int> = _imageRevision.asStateFlow()
@@ -168,6 +171,77 @@ class KeyframeMarkStore(
                 .onFailure { PikoLog.w(TAG, "关键帧标记写入失败", it) }
         }
         if (push) backup?.schedulePush(mediaKey, aliasesOf[mediaKey]?.firstOrNull(), marks)
+        updateIndexLocked(mediaKey, marks.isNotEmpty())
+    }
+
+    /**
+     * 维护「哪些片子有标记」这张小清单。
+     *
+     * 随机播放要在一屏之外找片子，不能靠逐个打开详情页去加载标记；写的时候顺手记一笔，
+     * 读的时候一次拿到全集。清单只存标识，删空了就摘掉。
+     *
+     * 清单还没建过（升级上来的旧数据）时不动它：那种情况由 [rebuildMarkIndex] 一次性扫出来，
+     * 先写入一份只有一条的清单反而会漏掉升级前打的点。
+     */
+    private suspend fun updateIndexLocked(mediaKey: String, hasMarks: Boolean) {
+        val known = indexKeys ?: decodeKeysOrNull(slotOf(INDEX_KEY)) ?: return
+        val keys = (listOf(mediaKey) + aliasesOf[mediaKey].orEmpty()).filter { it.isNotBlank() }.toSet()
+        val next = if (hasMarks) known + keys else known - keys
+        if (next == known) return
+        indexKeys = next
+        writeIndexLocked(next)
+    }
+
+    /**
+     * 本机有标记的媒体标识（含 gcid 别名）；清单还没建过时返回 null。
+     *
+     * 只读本地；云端其它设备打的点要等这部片子被打开过一次、合并进本地之后才会出现在这里。
+     */
+    suspend fun mediaKeysWithMarks(): Set<String>? = mutex.withLock {
+        indexKeys ?: decodeKeysOrNull(slotOf(INDEX_KEY))?.also { indexKeys = it }
+    }
+
+    /**
+     * 重建「有标记的片子」清单：把候选文件挨个读一遍本地记录，有标记的收进来。
+     *
+     * 只在清单还不存在时调一次（升级上来的用户），之后靠打点/删点增量维护。
+     * 除主键 fileId 外也看 gcid，1.7.6/1.7.7 那两版按内容哈希存下的点也能捞回来。
+     */
+    suspend fun rebuildMarkIndex(candidates: List<Pair<String, String?>>): Set<String> = mutex.withLock {
+        val found = candidates.mapNotNullTo(mutableSetOf()) { (fileId, gcid) ->
+            if (fileId.isBlank()) return@mapNotNullTo null
+            val own = decode(slotOf(fileId))
+            val alias = gcid?.takeIf { it.isNotBlank() }?.let { decode(slotOf(it)) }.orEmpty()
+            fileId.takeIf { own.isNotEmpty() || alias.isNotEmpty() }
+        }
+        indexKeys = found
+        writeIndexLocked(found)
+        found
+    }
+
+    private suspend fun writeIndexLocked(keys: Set<String>) {
+        runCatching { preferences.setRawSlot(INDEX_KEY, json.encodeToString(keys.toList())) }
+            .onFailure { PikoLog.w(TAG, "关键帧索引写入失败", it) }
+    }
+
+    /**
+     * 只从本机偏好读标记，不碰云端。
+     *
+     * 随机播放一次要扫几十上百个文件，用 [ensureLoaded] 会给每个都发一次拉取请求；
+     * 这里只读本地，够快也不会把网络打满。
+     */
+    suspend fun ensureLoadedLocal(mediaKey: String, aliases: List<String> = emptyList()) {
+        if (mediaKey.isBlank()) return
+        val extra = aliases.filter { it.isNotBlank() && it != mediaKey }.distinct()
+        mutex.withLock {
+            aliasesOf[mediaKey] = extra
+            if (!loaded.add(mediaKey)) return@withLock
+            val merged = readSlotsLocked(listOf(mediaKey) + extra)
+            flows.getOrPut(mediaKey) { MutableStateFlow(emptyList()) }.value = merged
+            if (extra.isNotEmpty() && decode(slotOf(mediaKey)) != merged) {
+                writeLocked(mediaKey, merged, push = false)
+            }
+        }
     }
 
     /** 拉一次云端并把缺的并进本地；本地有云端没有的保持不动（下次打点会一起传上去）。 */
@@ -205,12 +279,19 @@ class KeyframeMarkStore(
         }
     }
 
+    private fun decodeKeysOrNull(raw: String?): Set<String>? {
+        if (raw == null) return null
+        return runCatching { json.decodeFromString<List<String>>(raw).toSet() }.getOrDefault(emptySet())
+    }
+
     private fun storageKey(mediaKey: String) = "player.keyframes.v1.$mediaKey"
 
     companion object {
         private const val TAG = "Keyframes"
         const val MAX_MARKS = 100
         const val MERGE_WINDOW_MILLIS = 1500L
+        /** 有标记的媒体标识清单。 */
+        private const val INDEX_KEY = "player.keyframes.index.v1"
     }
 }
 

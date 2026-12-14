@@ -532,6 +532,17 @@ class LibraryStore(
     }
 
     /**
+     * 随机关键帧用：库里的全部文件。
+     *
+     * 一次全表查询再在内存里过滤，比按作品逐个查快得多，也不用先拿作品清单；
+     * 几千条记录读一遍是毫秒级，随机点一次的开销比发一次网络请求还小。
+     */
+    suspend fun allFiles(): List<ScannedWorkFile> = withQueries { q ->
+        q.selectAllFiles().executeAsList()
+            .map { ScannedWorkFile(it.file_id, it.name, it.size, it.folder_id, it.part, it.gcid) }
+    }.orEmpty()
+
+    /**
      * 网盘里删掉了整部作品：索引连同文件清单、演员、标签、截图、收藏一起清掉。
      * 不清的话海报墙上会留一张点进去没有文件的空壳，点播放只会报错。
      *
