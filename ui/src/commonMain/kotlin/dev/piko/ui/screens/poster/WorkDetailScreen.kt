@@ -1,9 +1,15 @@
 package dev.piko.ui.screens.poster
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,44 +39,51 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.ImageNotSupported
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.Subtitles
+import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material.icons.outlined.Translate
-import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.ImageNotSupported
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.SubcomposeAsyncImage
@@ -79,6 +93,7 @@ import dev.piko.shared.library.ScannedWorkFile
 import dev.piko.shared.library.WorkDetail
 import dev.piko.shared.media.PikoMediaRepository
 import dev.piko.shared.media.PreparedPlayback
+import dev.piko.shared.media.player.KeyframeMark
 import dev.piko.shared.media.player.PlaybackTarget
 import dev.piko.ui.LocalPikoServices
 import dev.piko.ui.components.PikoDialog
@@ -88,8 +103,12 @@ import dev.piko.ui.components.PikoScaffold
 import dev.piko.ui.components.PikoSheet
 import dev.piko.ui.components.PikoTopBar
 import dev.piko.ui.components.iconBarItem
+import dev.piko.ui.format.formatDurationMillis
 import dev.piko.ui.platform.LocalPikoPlatform
+import dev.piko.ui.screens.player.LocalKeyframeImageStore
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
 /** 详情页播放选择里的两个来源：网盘里能直接打开的真实文件、引用保存的虚拟条目。 */
@@ -97,6 +116,12 @@ enum class FileVersion(val label: String) {
     REAL("网盘文件"),
     VAULT("引用保存"),
 }
+
+/** 标记点 + 它属于哪个文件：同一部作品有多个文件时，点缩略图要用对的那个开播。 */
+private data class MarkedFrame(
+    val file: ScannedWorkFile,
+    val mark: KeyframeMark,
+)
 
 /**
  * 一部作品的详情，版式照参考图从上到下：
@@ -111,7 +136,8 @@ enum class FileVersion(val label: String) {
 fun WorkDetailScreen(
     code: String,
     onBackClick: () -> Unit,
-    onPlay: (ScannedWorkFile) -> Unit,
+    /** 第二个参数是从哪个时间开始播：标记点直接跳过去，普通播放传 null。 */
+    onPlay: (ScannedWorkFile, Long?) -> Unit,
     onFilterActor: (String) -> Unit,
     onFilterTag: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -127,6 +153,8 @@ fun WorkDetailScreen(
     var loading by remember { mutableStateOf(true) }
     var subtitleFile by remember { mutableStateOf<ScannedWorkFile?>(null) }
     var favorite by remember { mutableStateOf(false) }
+    // 底栏「标记点」按钮：展开后底栏上方出现这部片的标记截图
+    var markersOpen by remember { mutableStateOf(false) }
     // 顶栏「刮削这部」进行中
     var scraping by remember { mutableStateOf(false) }
     // 截图全屏查看：点开的是第几张
@@ -186,6 +214,34 @@ fun WorkDetailScreen(
         loading = false
     }
 
+    // 标记点按 fileId 存，和播放器同一口径（早期版本按 gcid 存下的点作为别名合并进来）。
+    // 一部作品有多个文件时逐个读、按文件顺序拼在一起，点哪张就用它所属的那个文件开播。
+    val markFiles = remember(detail) {
+        detail?.files.orEmpty().filter { it.fileId.isNotBlank() }
+    }
+    LaunchedEffect(markFiles) {
+        markFiles.forEach { file ->
+            services.keyframeMarks.ensureLoaded(
+                file.fileId,
+                listOfNotNull(file.gcid?.takeIf(String::isNotBlank)),
+            )
+        }
+    }
+    val markFlows = remember(markFiles) { markFiles.map { services.keyframeMarks.marks(it.fileId) } }
+    val markedFrames by remember(markFlows) {
+        if (markFlows.isEmpty()) {
+            flowOf(emptyList<MarkedFrame>())
+        } else {
+            combine(markFlows) { lists ->
+                lists.flatMapIndexed { index, marks ->
+                    marks.map { MarkedFrame(file = markFiles[index], mark = it) }
+                }
+            }
+        }
+    }.collectAsState(emptyList())
+    // 换机后图是后台悄悄补下来的，列表本身没变，靠这个计数让缩略图重读文件
+    val markImageRevision by services.keyframeMarks.imageRevision.collectAsState()
+
     PikoScaffold(
         modifier = modifier,
         topBar = {
@@ -205,12 +261,22 @@ fun WorkDetailScreen(
                             ),
                         )
                     }
+                    // 搜索字幕从底栏挪到这里：底栏中间那块让给标记点
+                    add(
+                        iconBarItem(
+                            Icons.Outlined.Subtitles,
+                            "搜索字幕",
+                            priority = 1,
+                            enabled = detail?.files?.isNotEmpty() == true,
+                            onClick = { detail?.files?.firstOrNull()?.let { subtitleFile = it } },
+                        ),
+                    )
                     // 收藏移到底栏后，这里改成「只刮这一部」：MetaTube 重刮一次当前作品
                     add(
                         iconBarItem(
                             Icons.Outlined.AutoAwesome,
                             if (scraping) "正在刮削…" else "刮削这部",
-                            priority = 1,
+                            priority = 2,
                             enabled = !scraping,
                             onClick = scrapeThis,
                         ),
@@ -218,35 +284,48 @@ fun WorkDetailScreen(
                 },
             )
         },
-        // 固定底栏：播放 / 字幕 / 收藏（参考图），不随内容滚动
+        // 固定底栏：播放 / 标记点 / 收藏（参考图），不随内容滚动。
+        // 标记点展开时图片框从底栏上方长出来，内容区被顶上去而不是被盖住
         bottomBar = {
             detail?.let { d ->
-                DetailActionBar(
-                    canPlay = d.files.isNotEmpty(),
-                    onPlay = {
-                        val real = d.files.filterNot { VaultEntry.isVaulted(it.fileId) }
-                        val vault = d.files.filter { VaultEntry.isVaulted(it.fileId) }
-                        fun play(group: List<ScannedWorkFile>, version: FileVersion) {
-                            if (group.size > 1) fileSheet = version else group.firstOrNull()?.let(onPlay)
-                        }
-                        when {
-                            real.isEmpty() && vault.isEmpty() -> Unit
-                            real.isEmpty() -> play(vault, FileVersion.VAULT)
-                            vault.isEmpty() -> play(real, FileVersion.REAL)
-                            // 两个版本都在：先问播哪个，别默认挑一个让人以为另一个丢了
-                            else -> pickingVersion = true
-                        }
-                    },
-                    canSubtitle = d.files.isNotEmpty(),
-                    onSubtitle = { d.files.firstOrNull()?.let { subtitleFile = it } },
-                    favorite = favorite,
-                    onFavorite = {
-                        scope.launch {
-                            favorite = services.libraryStore?.toggleWorkFavorite(code) ?: false
-                            services.posterWall?.refreshList()
-                        }
-                    },
-                )
+                Column {
+                    WorkMarkersPanel(
+                        visible = markersOpen,
+                        frames = markedFrames,
+                        refreshKey = markImageRevision,
+                        onPick = { frame ->
+                            markersOpen = false
+                            onPlay(frame.file, frame.mark.positionMillis)
+                        },
+                    )
+                    DetailActionBar(
+                        canPlay = d.files.isNotEmpty(),
+                        onPlay = {
+                            val real = d.files.filterNot { VaultEntry.isVaulted(it.fileId) }
+                            val vault = d.files.filter { VaultEntry.isVaulted(it.fileId) }
+                            fun play(group: List<ScannedWorkFile>, version: FileVersion) {
+                                if (group.size > 1) fileSheet = version else group.firstOrNull()?.let { onPlay(it, null) }
+                            }
+                            when {
+                                real.isEmpty() && vault.isEmpty() -> Unit
+                                real.isEmpty() -> play(vault, FileVersion.VAULT)
+                                vault.isEmpty() -> play(real, FileVersion.REAL)
+                                // 两个版本都在：先问播哪个，别默认挑一个让人以为另一个丢了
+                                else -> pickingVersion = true
+                            }
+                        },
+                        markCount = markedFrames.size,
+                        marksOpen = markersOpen,
+                        onMarks = { markersOpen = !markersOpen },
+                        favorite = favorite,
+                        onFavorite = {
+                            scope.launch {
+                                favorite = services.libraryStore?.toggleWorkFavorite(code) ?: false
+                                services.posterWall?.refreshList()
+                            }
+                        },
+                    )
+                }
             }
         },
     ) { padding ->
@@ -900,7 +979,7 @@ fun WorkDetailScreen(
                         }
                         IconButton(onClick = {
                             pickingVersion = false
-                            if (group.size > 1) fileSheet = version else onPlay(group.first())
+                            if (group.size > 1) fileSheet = version else onPlay(group.first(), null)
                         }) {
                             Icon(Icons.Outlined.PlayArrow, contentDescription = "播放${version.label}")
                         }
@@ -936,7 +1015,7 @@ fun WorkDetailScreen(
                         )
                         IconButton(onClick = {
                             fileSheet = null
-                            onPlay(file)
+                            onPlay(file, null)
                         }) {
                             Icon(Icons.Outlined.PlayArrow, contentDescription = "播放")
                         }
@@ -1092,8 +1171,9 @@ private const val PreviewLoopMillis = 30_000L
 private fun DetailActionBar(
     canPlay: Boolean,
     onPlay: () -> Unit,
-    canSubtitle: Boolean,
-    onSubtitle: () -> Unit,
+    markCount: Int,
+    marksOpen: Boolean,
+    onMarks: () -> Unit,
     favorite: Boolean,
     onFavorite: () -> Unit,
 ) {
@@ -1114,12 +1194,41 @@ private fun DetailActionBar(
                 Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(24.dp))
                 Text("播放", modifier = Modifier.padding(start = 6.dp))
             }
-            IconButton(
-                onClick = onSubtitle,
-                enabled = canSubtitle,
-                modifier = Modifier.padding(start = 10.dp).size(56.dp),
-            ) {
-                Icon(Icons.Outlined.Subtitles, contentDescription = "字幕", modifier = Modifier.size(26.dp))
+            // 标记点：展开时按钮变实心，右上角带数量
+            Box(modifier = Modifier.padding(start = 10.dp)) {
+                IconButton(
+                    onClick = onMarks,
+                    modifier = Modifier.size(56.dp),
+                ) {
+                    Icon(
+                        if (marksOpen) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                        contentDescription = "标记点",
+                        modifier = Modifier.size(26.dp),
+                    )
+                }
+                if (markCount > 0) {
+                    // 行高按 16dp 换算成 sp，数字才落在圆心（与播放器里的角标同一写法）
+                    val badgeLineHeight = with(LocalDensity.current) { 16.dp.toSp() }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = (-2).dp)
+                            .size(16.dp)
+                            .background(MaterialTheme.colorScheme.error, RoundedCornerShape(percent = 50)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (markCount > 99) "99+" else markCount.toString(),
+                            color = MaterialTheme.colorScheme.onError,
+                            fontSize = if (markCount > 9) 8.sp else 9.sp,
+                            lineHeight = badgeLineHeight,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
             }
             IconButton(
                 onClick = onFavorite,
@@ -1132,6 +1241,163 @@ private fun DetailActionBar(
                 )
             }
         }
+    }
+}
+
+/**
+ * 底栏上方的标记点图片框：横向排开的缩略图，点一张就从那个时间开始播。
+ *
+ * 图来自播放器打点时抓下的 JPEG（按内容哈希 + 标记 id 存在 filesDir）；没抓到图的标记
+ * 显示书签占位，时间码照常可点。
+ */
+@Composable
+private fun WorkMarkersPanel(
+    visible: Boolean,
+    frames: List<MarkedFrame>,
+    /** 云端补下图后加一，让缩略图重新读一次文件。 */
+    refreshKey: Int,
+    onPick: (MarkedFrame) -> Unit,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = expandVertically() + fadeIn(),
+        exit = shrinkVertically() + fadeOut(),
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            if (frames.isEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 18.dp),
+                ) {
+                    Icon(
+                        Icons.Outlined.BookmarkBorder,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "还没有标记点：播放时点画面左侧的按钮，长按就能在当前画面打点",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 10.dp),
+                    )
+                }
+            } else {
+                // 一部作品多个文件时标出集数，不然两张缩略图看着像重复的
+                val multiFile = frames.map { it.file.fileId }.distinct().size > 1
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    itemsIndexed(
+                        items = frames,
+                        key = { _, frame -> "${frame.file.fileId}/${frame.mark.id}" },
+                    ) { index, frame ->
+                        MarkThumbnail(
+                            mark = frame.mark,
+                            mediaKey = frame.file.fileId,
+                            badge = if (multiFile) episodeLabel(frame.file, frames) else null,
+                            refreshKey = refreshKey,
+                            onPick = { onPick(frame) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 多文件作品里，这张图属于第几个文件（按详情页文件顺序，1 起）。 */
+private fun episodeLabel(file: ScannedWorkFile, frames: List<MarkedFrame>): String? {
+    if (file.part != null) return file.part
+    val order = frames.map { it.file.fileId }.distinct().indexOf(file.fileId)
+    return if (order >= 0) "${order + 1}" else null
+}
+
+/** 一张标记缩略图：16:9 图（或占位）+ 时间码。 */
+@Composable
+private fun MarkThumbnail(
+    mark: KeyframeMark,
+    mediaKey: String,
+    badge: String?,
+    refreshKey: Int,
+    onPick: () -> Unit,
+) {
+    val imageStore = LocalKeyframeImageStore.current
+    // hasImage 先于文件存在：标记先记下，图晚一步落盘，所以这两个都要作为 key 重新读
+    val bitmap by produceState<ImageBitmap?>(
+        null,
+        mark.id,
+        mark.hasImage,
+        mediaKey,
+        refreshKey,
+    ) {
+        value = if (mark.hasImage && imageStore != null && mediaKey.isNotBlank()) {
+            runCatching { imageStore.load(mediaKey, mark.id) }.getOrNull()
+        } else {
+            null
+        }
+    }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .width(132.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onPick)
+            .padding(bottom = 2.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            contentAlignment = Alignment.Center,
+        ) {
+            val frame = bitmap
+            if (frame != null) {
+                Image(
+                    bitmap = frame,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Icon(
+                    Icons.Outlined.BookmarkBorder,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (badge != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.62f),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(5.dp),
+                ) {
+                    Text(
+                        text = badge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+            }
+        }
+        Text(
+            text = formatDurationMillis(mark.positionMillis),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 5.dp),
+        )
     }
 }
 

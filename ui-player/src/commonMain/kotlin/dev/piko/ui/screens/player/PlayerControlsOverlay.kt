@@ -183,6 +183,8 @@ fun MobilePlayerControls(
      */
     keyframeMediaKey: String? = null,
     keyframeMarks: List<KeyframeMark> = emptyList(),
+    /** 云端补下缩略图后加一，面板里的图会重读一次。 */
+    keyframeImageRevision: Int = 0,
     /** 长按按钮时打点。由调用方负责抓图与写存储，控件层只管触发。 */
     onAddKeyframe: (() -> Unit)? = null,
     onRemoveKeyframe: ((String) -> Unit)? = null,
@@ -1020,6 +1022,7 @@ fun MobilePlayerControls(
                             imageStore = LocalKeyframeImageStore.current,
                             frameAt = { millis -> scrubFrameCache?.frameAt(millis) },
                             frameRevision = if (keyframePanelOpen) (scrubFrameCache?.revision ?: 0) else 0,
+                            imageRevision = keyframeImageRevision,
                             onSeek = { target ->
                                 keyframePanelOpen = false
                                 ui.interacted()

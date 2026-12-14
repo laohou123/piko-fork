@@ -45,8 +45,10 @@ internal class AndroidKeyframeImageStore(
     }
 
     override suspend fun load(mediaKey: String, markId: String): ImageBitmap? = withContext(Dispatchers.IO) {
-        val file = fileFor(mediaKey, markId)
-        if (!file.isFile) return@withContext null
+        // 标记的存储主键从 gcid 换成了 fileId，早期存下的图还在 gcid 目录里；
+        // 文件名就是标记 id，所以主路径找不到时按 id 兜底扫一遍（最多百来个目录，只发生一次）。
+        val file = fileFor(mediaKey, markId).takeIf { it.isFile } ?: findByMarkId(markId)
+        if (file == null) return@withContext null
         runCatching { BitmapFactory.decodeFile(file.path)?.asImageBitmap() }
             .onFailure { PikoLog.w(TAG, "关键帧截图读取失败 mark=$markId", it) }
             .getOrNull()
@@ -54,6 +56,17 @@ internal class AndroidKeyframeImageStore(
 
     override fun delete(mediaKey: String, markId: String) {
         runCatching { fileFor(mediaKey, markId).delete() }
+        // 老 key 目录里的同一张也一起清掉，免得换回旧版本时又冒出来
+        runCatching { findByMarkId(markId)?.delete() }
+    }
+
+    /** 在所有媒体目录里找这个标记的图。 */
+    private fun findByMarkId(markId: String): File? {
+        val name = "${KeyframeImagePaths.safeName(markId)}.jpg"
+        val root = File(filesDir, "keyframes")
+        return root.listFiles()?.asSequence()
+            ?.mapNotNull { dir -> File(dir, name).takeIf { it.isFile } }
+            ?.firstOrNull()
     }
 
     private suspend fun copyFrame(view: SurfaceView): Bitmap? = suspendCancellableCoroutine { cont ->
@@ -103,13 +116,7 @@ internal class AndroidKeyframeImageStore(
     }
 
     private fun fileFor(mediaKey: String, markId: String): File =
-        File(File(File(filesDir, "keyframes"), safeName(mediaKey)), "${safeName(markId)}.jpg")
-
-    /** 媒体标识可能是 fileId（含斜杠、冒号），落到文件名前统一换掉；超长取哈希尾巴。 */
-    private fun safeName(raw: String): String {
-        val cleaned = raw.map { if (it.isLetterOrDigit() || it == '-' || it == '_') it else '_' }.joinToString("")
-        return if (cleaned.length <= 64) cleaned else cleaned.take(48) + "_" + cleaned.hashCode().toUInt().toString(16)
-    }
+        KeyframeImagePaths.file(filesDir, mediaKey, markId)
 
     private companion object {
         const val TAG = "Keyframes"

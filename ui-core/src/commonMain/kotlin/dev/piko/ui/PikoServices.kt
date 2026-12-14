@@ -24,6 +24,7 @@ import dev.piko.shared.data.VaultStore
 import dev.piko.shared.data.AccountScopedPreferences
 import dev.piko.shared.data.ArchivePasswordVault
 import dev.piko.shared.data.InstantMagnetRepository
+import dev.piko.shared.data.keyframeBackupIo
 import dev.piko.shared.data.MoveHistory
 import dev.piko.shared.data.OfflinePackTracker
 import dev.piko.shared.data.PikoCacheStore
@@ -128,6 +129,11 @@ class PikoServices(
     durableDatabaseFactory: PikoTreeDatabaseFactory? = null,
     val storyboardCache: dev.piko.shared.media.storyboard.StoryboardCache = dev.piko.shared.media.storyboard.InMemoryStoryboardCache(),
     cacheManager: dev.piko.shared.media.cache.PikoCacheManager? = null,
+    /**
+     * 关键帧缩略图的本机文件读写（备份上传、换机下载都走它）。
+     * 为 null 时只备份时间点，图仍留在各自设备上。
+     */
+    keyframeImageFiles: (() -> dev.piko.shared.media.player.KeyframeImageFiles?)? = null,
 ) {
     val memoryGovernor = dev.piko.shared.memory.PikoMemoryGovernor.Shared
     val workloadGovernor = dev.piko.shared.runtime.PikoWorkloadGovernor.Shared
@@ -156,9 +162,18 @@ class PikoServices(
     val preferences: PikoUserPreferences =
         cacheStore?.let { AccountScopedPreferences(platformPreferences, clientManager, it) } ?: platformPreferences
 
-    /** 播放器关键帧标记：按内容标识（优先 gcid）存时间点，图片由各端自己落文件。 */
+    /**
+     * 播放器关键帧标记：按 fileId 存时间点，图片由各端自己落文件。
+     *
+     * 打点后自动往网盘 `.piko-marks/` 传一份，读的时候拉回来合并，换机、多设备都能接上。
+     * 备份入口用 lambda 延后取 [driveRepository]（它在本属性之后才初始化）。
+     */
     val keyframeMarks: dev.piko.shared.media.player.KeyframeMarkStore =
-        dev.piko.shared.media.player.KeyframeMarkStore(preferences)
+        dev.piko.shared.media.player.KeyframeMarkStore(
+            preferences,
+            backupIo = { driveRepository.keyframeBackupIo() },
+            imageFiles = keyframeImageFiles,
+        )
 
     val driveRepository: DriveRepository = DriveRepository(
         clientManager,

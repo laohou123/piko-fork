@@ -62,6 +62,8 @@ internal fun KeyframeStrip(
     imageStore: KeyframeImageStore?,
     frameAt: (Long) -> ImageBitmap?,
     frameRevision: Int,
+    /** 云端补下图后加一，让已有标记重读一次文件。 */
+    imageRevision: Int,
     onSeek: (Long) -> Unit,
     onRemove: (String) -> Unit,
     onAddCurrent: () -> Unit,
@@ -122,6 +124,7 @@ internal fun KeyframeStrip(
                             imageStore = imageStore,
                             frameAt = frameAt,
                             frameRevision = frameRevision,
+                            imageRevision = imageRevision,
                             highlighted = abs(mark.positionMillis - currentPositionMillis) <= HIGHLIGHT_WINDOW_MILLIS,
                             onSeek = onSeek,
                             onRemove = onRemove,
@@ -140,6 +143,7 @@ private fun KeyframeRow(
     imageStore: KeyframeImageStore?,
     frameAt: (Long) -> ImageBitmap?,
     frameRevision: Int,
+    imageRevision: Int,
     highlighted: Boolean,
     onSeek: (Long) -> Unit,
     onRemove: (String) -> Unit,
@@ -151,6 +155,7 @@ private fun KeyframeRow(
         mark.id,
         mark.hasImage,
         frameRevision,
+        imageRevision,
         mediaKey,
         imageStore,
     ) {

@@ -856,7 +856,9 @@ fun PikoMainScaffold(
                                         WorkDetailScreen(
                                             code = screen.code,
                                             onBackClick = nav::popBack,
-                                            onPlay = { file -> nav.playLocal(file.fileId, file.name, null) },
+                                            onPlay = { file, startMillis ->
+                                                nav.playLocal(file.fileId, file.name, null, startMillis)
+                                            },
                                             onFilterActor = { actor ->
                                                 val wall = services.posterWall
                                                 postersReturnDetail = PosterWallJumpSource(

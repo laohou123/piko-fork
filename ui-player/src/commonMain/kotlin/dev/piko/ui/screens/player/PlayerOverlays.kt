@@ -80,6 +80,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalDensity
 
 /**
  * 竖屏放横屏片子时的全屏入口，落在画面下方的黑边里。
@@ -320,6 +321,10 @@ internal fun KeyframeToggle(
             }
         }
         if (count > 0) {
+            // 角标直径 16dp，行高按 dp 换算成 sp：直接写 16.sp 会跟着系统字体缩放变高，
+            // 数字就不在圆心了。行高等于角标高度时，Compose 会把行内多余空间上下均分，
+            // 单行文字正好落在圆心（不设行高则高度由字体 ascent/descent 决定，会整体偏上）。
+            val badgeLineHeight = with(LocalDensity.current) { 16.dp.toSp() }
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -333,7 +338,12 @@ internal fun KeyframeToggle(
                     color = MaterialTheme.colorScheme.onError,
                     fontSize = if (count > 9) 8.sp else 9.sp,
                     fontWeight = FontWeight.SemiBold,
+                    lineHeight = badgeLineHeight,
+                    textAlign = TextAlign.Center,
                     maxLines = 1,
+                    softWrap = false,
+                    // 铺满角标再居中：两位数和 "99+" 水平方向也不会各自偏一点
+                    modifier = Modifier.fillMaxSize(),
                 )
             }
         }

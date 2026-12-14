@@ -77,6 +77,8 @@ import dev.piko.ui.hasBackgroundWork
 import dev.piko.ui.fileWorkChanges
 import dev.piko.ui.VideoPlayerHost
 import dev.piko.ui.screens.player.MediampVideoPlayerScreen
+import dev.piko.ui.screens.player.AndroidKeyframeImageStore
+import dev.piko.ui.screens.player.LocalKeyframeImageStore
 import dev.piko.ui.theme.Appearance
 import dev.piko.ui.theme.SeedTheme
 import dev.piko.ui.theme.ThemeMode
@@ -183,13 +185,18 @@ class MainActivity : ComponentActivity() {
                 // Unmount PikoApp while locked so independent Compose Dialog/ModalBottomSheet windows
                 // cannot stay visible or interactive above AppLockOverlay; workspace state lives in services.
                 if (!isLocked) {
-                    PikoApp(
-                        onLanguageChanged = ::applyLanguage,
-                        services = app.services,
-                        platform = app.platform,
-                        appearance = appearance,
-                        videoPlayer = videoPlayer,
-                    )
+                    // 海报墙详情页要读播放器打的标记缩略图，这里提供只读存取器。
+                    // 抓帧用的 SurfaceView 由播放器自己 remember 的那个实例负责，这里传 null 即可
+                    val keyframeImages = remember { AndroidKeyframeImageStore(app.filesDir) { null } }
+                    CompositionLocalProvider(LocalKeyframeImageStore provides keyframeImages) {
+                        PikoApp(
+                            onLanguageChanged = ::applyLanguage,
+                            services = app.services,
+                            platform = app.platform,
+                            appearance = appearance,
+                            videoPlayer = videoPlayer,
+                        )
+                    }
                     AskForNotificationsOnFirstWork(app.services)
                     if (isHeightCompact()) HideStatusBarWhileShort()
                 } else {

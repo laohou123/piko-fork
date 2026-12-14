@@ -158,7 +158,13 @@ internal class MainBackStackCoordinator(
         }
     }
 
-    fun playLocal(fileId: String, fileName: String, localPath: String?) {
+    fun playLocal(
+        fileId: String,
+        fileName: String,
+        localPath: String?,
+        /** 打开后从哪一刻开始播；null 表示按播放历史续播。标记点跳转用。 */
+        startMillis: Long? = null,
+    ) {
         val candidate = FileStat(
             id = fileId,
             name = fileName,
@@ -171,8 +177,10 @@ internal class MainBackStackCoordinator(
             return
         }
         when (videoPlayer) {
-            is VideoPlayerHost.InApp -> backStack.add(Screen.VideoPlayer(fileId, fileName, localPath))
-            is VideoPlayerHost.Detached -> videoPlayer.open(VideoPlayerRequest(fileId, fileName, localPath))
+            is VideoPlayerHost.InApp -> backStack.add(Screen.VideoPlayer(fileId, fileName, localPath, startMillis))
+            is VideoPlayerHost.Detached -> videoPlayer.open(
+                VideoPlayerRequest(fileId, fileName, localPath, startMillis = startMillis),
+            )
         }
     }
 

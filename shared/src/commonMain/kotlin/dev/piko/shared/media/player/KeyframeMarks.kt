@@ -4,9 +4,13 @@ import dev.piko.data.auth.PikoUserPreferences
 import dev.piko.shared.log.PikoLog
 import kotlin.math.abs
 import kotlin.time.Clock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -15,7 +19,8 @@ import kotlinx.serialization.json.Json
 /**
  * 播放器里手动打的一个「关键帧」：本质是书签 + 一张缩略图，不改动视频文件本身。
  *
- * 按内容标识（优先 gcid）存，改名、移动目录、重新引用都不丢；同一部片子在不同设备上另存一份。
+ * 按文件标识存（主键 fileId，gcid 作别名），改名、移动目录、归档都不丢；
+ * 同一部片子在播放页和详情页看到的是同一份。
  */
 @Serializable
 data class KeyframeMark(
@@ -31,25 +36,70 @@ data class KeyframeMark(
  *
  * 选择偏好而不是文件，是为了三端共用一套实现；单条记录只有几十字节，一百条也不到 10 KB。
  * 图片不走这里，由各端自己落文件（见 ui-player 的 `KeyframeImageStore`）。
+ *
+ * 主键统一用 **fileId**：改名、移动、归档都不变，播放页和详情页都一定能拿到。
+ * gcid 作为别名一起读写，一是兼容 1.7.6 / 1.7.7 里按 gcid 存下的点，二是同一内容
+ * 换了个文件引用时还能接上。
  */
-class KeyframeMarkStore(private val preferences: PikoUserPreferences) {
+class KeyframeMarkStore(
+    private val preferences: PikoUserPreferences,
+    /** 网盘备份的入口；不给就只在本地存。取不到（未登录）时静默跳过。 */
+    backupIo: (() -> KeyframeBackupIo?)? = null,
+    /** 缩略图文件的本机读写；不给就只备份时间点。 */
+    imageFiles: (() -> KeyframeImageFiles?)? = null,
+) {
     private val json = Json { ignoreUnknownKeys = true }
     private val mutex = Mutex()
     private val flows = mutableMapOf<String, MutableStateFlow<List<KeyframeMark>>>()
     private val loaded = mutableSetOf<String>()
 
+    /** 主标识 → 同一部片子的其它标识（通常只有一个 gcid）。 */
+    private val aliasesOf = mutableMapOf<String, List<String>>()
+
+    /** 有图从云端补下来时加一，界面拿它当 key 重新读缩略图。 */
+    private val _imageRevision = MutableStateFlow(0)
+    val imageRevision: StateFlow<Int> = _imageRevision.asStateFlow()
+
+    /** 打点后往网盘传一份，读的时候拉回来合并；本地优先，失败不影响使用。 */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val backup = backupIo?.let {
+        KeyframeBackup(
+            io = it,
+            scope = scope,
+            imageFiles = imageFiles ?: { null },
+            onImagesChanged = { _imageRevision.value += 1 },
+        )
+    }
+
+
     /** 某部片子的标记列表（按时间正序）。首次 [ensureLoaded] 之后才有内容。 */
     fun marks(mediaKey: String): StateFlow<List<KeyframeMark>> =
         flows.getOrPut(mediaKey) { MutableStateFlow(emptyList()) }.asStateFlow()
 
-    /** 从偏好读一次；重复调用只读第一次，避免每次重组都去翻 DataStore。 */
-    suspend fun ensureLoaded(mediaKey: String) {
+    /**
+     * 从偏好读一次；重复调用只读第一次，避免每次重组都去翻 DataStore。
+     *
+     * [aliases] 是同一内容的其它标识（如 gcid）。有别名时会把几处的记录合并，
+     * 合并结果补写回主键，之后只按主键读写。
+     *
+     * 每次调用都会顺手看一眼云端（十分钟内不重复拉），把别的设备打的点并进来。
+     */
+    suspend fun ensureLoaded(mediaKey: String, aliases: List<String> = emptyList()) {
         if (mediaKey.isBlank()) return
+        val extra = aliases.filter { it.isNotBlank() && it != mediaKey }.distinct()
         mutex.withLock {
-            if (!loaded.add(mediaKey)) return@withLock
-            val decoded = decode(runCatching { preferences.getRawSlot(storageKey(mediaKey)) }.getOrNull())
-            flows.getOrPut(mediaKey) { MutableStateFlow(emptyList()) }.value = decoded
+            aliasesOf[mediaKey] = extra
+            if (loaded.add(mediaKey)) {
+                val merged = readSlotsLocked(listOf(mediaKey) + extra)
+                flows.getOrPut(mediaKey) { MutableStateFlow(emptyList()) }.value = merged
+                // 早期版本按 gcid 存的点：主键里没有（或不全）时把合并结果写回去，等于顺手做一次迁移。
+                // 这一步不上传，避免只是翻一下详情页就往网盘写文件。
+                if (extra.isNotEmpty() && decode(slotOf(mediaKey)) != merged) {
+                    writeLocked(mediaKey, merged, push = false)
+                }
+            }
         }
+        if (backup != null) scope.launch { syncRemote(mediaKey, extra.firstOrNull()) }
     }
 
     /**
@@ -79,6 +129,8 @@ class KeyframeMarkStore(private val preferences: PikoUserPreferences) {
             if (current.none { it.id == markId }) return@withLock
             writeLocked(mediaKey, current.filterNot { it.id == markId })
         }
+        // 云端那张图跟着一起删；本机的图由调用方（播放器/详情页）自己删
+        backup?.scheduleImageDelete(mediaKey, listOf(markId))
     }
 
     /** 截图晚一步落盘：标记先上墙，图抓到了再把这个标志翻过来，面板随即换成真图。 */
@@ -94,18 +146,55 @@ class KeyframeMarkStore(private val preferences: PikoUserPreferences) {
         if (mediaKey.isBlank()) return emptyList()
         if (mediaKey !in loaded) {
             loaded += mediaKey
-            val decoded = decode(runCatching { preferences.getRawSlot(storageKey(mediaKey)) }.getOrNull())
-            flows.getOrPut(mediaKey) { MutableStateFlow(emptyList()) }.value = decoded
-            return decoded
+            val merged = readSlotsLocked(listOf(mediaKey) + aliasesOf[mediaKey].orEmpty())
+            flows.getOrPut(mediaKey) { MutableStateFlow(emptyList()) }.value = merged
+            return merged
         }
         return flows[mediaKey]?.value.orEmpty()
     }
 
-    private suspend fun writeLocked(mediaKey: String, marks: List<KeyframeMark>) {
+    private suspend fun readSlotsLocked(keys: List<String>): List<KeyframeMark> =
+        mergeMarks(keys.map { decode(slotOf(it)) })
+
+    private suspend fun slotOf(mediaKey: String): String? =
+        runCatching { preferences.getRawSlot(storageKey(mediaKey)) }.getOrNull()
+
+    private suspend fun writeLocked(mediaKey: String, marks: List<KeyframeMark>, push: Boolean = true) {
         flows.getOrPut(mediaKey) { MutableStateFlow(emptyList()) }.value = marks
-        runCatching { preferences.setRawSlot(storageKey(mediaKey), json.encodeToString(marks)) }
-            .onFailure { PikoLog.w(TAG, "关键帧标记写入失败", it) }
+        val encoded = json.encodeToString(marks)
+        // 主键与别名各写一份：总数不到 10 KB，换来任何一侧单独读都能拿到
+        (listOf(mediaKey) + aliasesOf[mediaKey].orEmpty()).distinct().forEach { key ->
+            runCatching { preferences.setRawSlot(storageKey(key), encoded) }
+                .onFailure { PikoLog.w(TAG, "关键帧标记写入失败", it) }
+        }
+        if (push) backup?.schedulePush(mediaKey, aliasesOf[mediaKey]?.firstOrNull(), marks)
     }
+
+    /** 拉一次云端并把缺的并进本地；本地有云端没有的保持不动（下次打点会一起传上去）。 */
+    private suspend fun syncRemote(mediaKey: String, gcid: String?) {
+        val backing = backup ?: return
+        val local = marks(mediaKey).value
+        val remote = runCatching { backing.pull(mediaKey, gcid, local) }.getOrNull()
+        if (remote == null) {
+            // 云端还没有这部片子的备份（多半是升级前打的点）：把本地已有的补传一次，
+            // 之后换机、开新设备才看得到。已经对齐过的不再重复传。
+            if (local.isNotEmpty() && !backing.isBacked(mediaKey)) {
+                backing.schedulePush(mediaKey, gcid, local)
+            }
+            return
+        }
+        if (remote == local) return
+        mutex.withLock {
+            val current = flows[mediaKey]?.value.orEmpty()
+            val merged = mergeMarks(listOf(current, remote))
+            if (merged == current) return@withLock
+            // 合并结果落本地；不再推云端，免得两台设备来回对传
+            writeLocked(mediaKey, merged, push = false)
+        }
+    }
+
+    private fun mergeMarks(lists: List<List<KeyframeMark>>): List<KeyframeMark> =
+        mergeKeyframeMarks(lists, MERGE_WINDOW_MILLIS)
 
     private fun decode(raw: String?): List<KeyframeMark> {
         if (raw.isNullOrBlank()) return emptyList()
@@ -123,4 +212,32 @@ class KeyframeMarkStore(private val preferences: PikoUserPreferences) {
         const val MAX_MARKS = 100
         const val MERGE_WINDOW_MILLIS = 1500L
     }
+}
+
+/**
+ * 合并几处记录：同 id 的只留一条；位置相差 [windowMillis] 以内视作同一个点，
+ * 优先保留抓到图的、创建更早的那条（图文件是按 id 存的，留错 id 会掉图）。
+ *
+ * 本地与云端备份共用这一套规则，两台设备各自的点并起来才不会是两排重叠的缩略图。
+ */
+internal fun mergeKeyframeMarks(
+    lists: List<List<KeyframeMark>>,
+    windowMillis: Long,
+): List<KeyframeMark> {
+    val all = lists.flatten()
+    if (all.isEmpty()) return emptyList()
+    val seen = mutableSetOf<String>()
+    val sorted = all
+        .filter { seen.add(it.id) }
+        .sortedWith(compareBy({ it.positionMillis }, { it.createdAtMillis }))
+    val out = mutableListOf<KeyframeMark>()
+    for (mark in sorted) {
+        val last = out.lastOrNull()
+        if (last != null && mark.positionMillis - last.positionMillis <= windowMillis) {
+            if (mark.hasImage && !last.hasImage) out[out.lastIndex] = mark
+            continue
+        }
+        out.add(mark)
+    }
+    return out
 }

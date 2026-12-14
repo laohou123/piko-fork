@@ -309,6 +309,10 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
                 }
             },
             subtitleSaver = AndroidSubtitleFileSaver(this),
+            // 关键帧缩略图跟着标记一起备份：上传读这里，换机后下载也写这里
+            keyframeImageFiles = {
+                dev.piko.ui.screens.player.AndroidKeyframeImageFiles(filesDir)
+            },
         )
         appScope.launch {
             combine(sessionManager.cacheMaxBytesFlow, sessionManager.cacheMaxAgeDaysFlow) { cap, days -> cap to days }

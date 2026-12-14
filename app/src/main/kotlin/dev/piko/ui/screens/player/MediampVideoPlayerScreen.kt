@@ -542,9 +542,17 @@ fun MediampVideoPlayerScreen(
         }
     }
 
-    // 关键帧标记：优先按内容哈希（gcid）存，改名、移动目录、重新引用都不丢；拿不到时退回 fileId
-    val keyframeMediaKey = remember(state.fileId, state.storyboardSource?.gcid) {
-        state.storyboardSource?.gcid?.takeIf { it.isNotBlank() } ?: state.fileId.takeIf { it.isNotBlank() }
+    // 关键帧标记：主键用 fileId（改名、移动、归档都不变，详情页也一定拿得到），
+    // gcid 只作别名 —— 早期版本按 gcid 存过点，合并进来后照常显示。
+    // 注意 gcid 要取 mediaInfo 的，storyboardSource 只在有 480P 转码档时才非空，不能当通用来源。
+    val keyframeMediaKey = remember(state.fileId) {
+        state.fileId.takeIf { it.isNotBlank() }
+    }
+    val keyframeAliases = remember(state.mediaInfo?.gcid, state.storyboardSource?.gcid) {
+        listOfNotNull(
+            state.mediaInfo?.gcid?.takeIf { it.isNotBlank() },
+            state.storyboardSource?.gcid?.takeIf { it.isNotBlank() },
+        ).distinct()
     }
     val keyframeImageStore = remember(backend, context) {
         AndroidKeyframeImageStore(context.filesDir) { backend.videoSurfaceView }
@@ -553,8 +561,10 @@ fun MediampVideoPlayerScreen(
         services.keyframeMarks.marks(keyframeMediaKey.orEmpty())
     }
     val keyframeMarks by keyframeMarksFlow.collectAsState()
-    LaunchedEffect(keyframeMediaKey) {
-        keyframeMediaKey?.let { services.keyframeMarks.ensureLoaded(it) }
+    // 从云端补下来的缩略图不会改标记列表，单独跟一个计数让面板重读文件
+    val keyframeImageRevision by services.keyframeMarks.imageRevision.collectAsState()
+    LaunchedEffect(keyframeMediaKey, keyframeAliases) {
+        keyframeMediaKey?.let { services.keyframeMarks.ensureLoaded(it, keyframeAliases) }
     }
 
     CompositionLocalProvider(
@@ -720,6 +730,7 @@ fun MediampVideoPlayerScreen(
                     // 关键帧标记：左侧悬浮按钮，长按打点。截图在后台抓，抓不到只记时间点
                     keyframeMediaKey = keyframeMediaKey,
                     keyframeMarks = keyframeMarks,
+                    keyframeImageRevision = keyframeImageRevision,
                     onAddKeyframe = keyframeMediaKey?.let { mediaKey ->
                         {
                             scope.launch {
