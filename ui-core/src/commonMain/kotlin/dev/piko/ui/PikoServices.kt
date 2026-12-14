@@ -544,6 +544,7 @@ class PikoServices(
         dev.piko.ui.random.RandomKeyframes(
             marks = keyframeMarks,
             files = { libraryStore?.allFiles().orEmpty() },
+            syncScope = backgroundScope,
         )
     }
 

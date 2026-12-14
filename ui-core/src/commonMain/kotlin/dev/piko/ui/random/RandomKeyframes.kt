@@ -3,12 +3,14 @@ package dev.piko.ui.random
 import dev.piko.shared.library.ScannedWorkFile
 import dev.piko.shared.media.player.KeyframeMarkStore
 import kotlin.random.Random
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -21,12 +23,14 @@ import kotlinx.coroutines.withTimeoutOrNull
  * 每次尽力换一部片子，只有库里真只有一部时才允许连续同片。
  *
  * 挑片走两段：先用本地索引拿到「有标记的文件 id」，再一次查库把这些文件的文件名拿到。
- * 挑片本身只读本地——划一下就要出画面，不能等云端；只在点按钮进入时（距上次超过一分钟）
- * 顺手做一次增量检查，把其它设备新打的点拉进来。
+ * 挑片本身只读本地——点一下、划一下就要出画面，不能等云端；云端增量检查放在后台
+ * 顺手跑，只有本地一个关键帧都没有（多半是新设备还没同步过）时才等它一次。
  */
 class RandomKeyframes(
     private val marks: KeyframeMarkStore,
     private val files: suspend () -> List<ScannedWorkFile>,
+    /** 后台顺手检查云端备份用；不给就只在本地为空时同步等一次。 */
+    private val syncScope: CoroutineScope? = null,
 ) {
     /** 一次抽中的结果：哪个文件、从哪一刻开始。 */
     data class Pick(
@@ -75,19 +79,41 @@ class RandomKeyframes(
     private val history = ArrayDeque<Pick>()
     private val switchLock = Mutex()
 
-    /** 开始连播：抽一个出来并返回；一个关键帧都没有时返回 null。 */
-    suspend fun start(): Pick? = switchLock.withLock {
+    /**
+     * 开始连播：抽一个出来并返回；一个关键帧都没有时返回 null。
+     *
+     * 本地有得播就立刻开播，云端增量检查丢到后台跑——以前这里同步等云端，
+     * 启动同步占着锁时要卡满 8 秒，点下去像没反应。只有本地一个关键帧都没有时，
+     * 才等云端同步一次（最多 8 秒，新设备第一次用）。
+     */
+    suspend fun start(): Pick? {
+        val local = switchLock.withLock { startLocked() }
+        if (local != null) {
+            syncScope?.launch {
+                runCatching { marks.syncAllMarksFromCloud(minIntervalMillis = SYNC_MIN_INTERVAL_MILLIS) }
+            }
+            return local
+        }
+        withTimeoutOrNull(CLOUD_WAIT_MILLIS) {
+            marks.syncAllMarksFromCloud(minIntervalMillis = SYNC_MIN_INTERVAL_MILLIS)
+        }
+        return switchLock.withLock {
+            val pick = pickNext()
+            current = pick
+            isActive = pick != null
+            pick
+        }
+    }
+
+    private suspend fun startLocked(): Pick? {
         history.clear()
         _canGoBack.value = false
         hintShown = false
         current = null
-        // 启动或回前台时的增量同步可能还没完成（或当时没网），点按钮时补一次；
-        // 一分钟内刚同步过会直接跳过，最多等 8 秒，拉不到不拖住按钮
-        withTimeoutOrNull(8_000L) { marks.syncAllMarksFromCloud(minIntervalMillis = 60_000L) }
         val pick = pickNext()
         current = pick
         isActive = pick != null
-        pick
+        return pick
     }
 
     /**
@@ -172,5 +198,9 @@ class RandomKeyframes(
     companion object {
         /** 往回划最多记这么多段，够翻几屏就行。 */
         private const val HISTORY_LIMIT = 20
+        /** 点按钮时后台补查云端的最小间隔，免得连点几次连发请求。 */
+        private const val SYNC_MIN_INTERVAL_MILLIS = 60_000L
+        /** 本地没有标记时愿意等云端同步的上限。 */
+        private const val CLOUD_WAIT_MILLIS = 8_000L
     }
 }
