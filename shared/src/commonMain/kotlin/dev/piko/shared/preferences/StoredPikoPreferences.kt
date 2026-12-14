@@ -858,6 +858,10 @@ class StoredPikoPreferences(
         settings.set(KEY_TRANSLATION_CONCURRENCY, count.toString())
         translationConcurrency.value = count
     }
+
+    override suspend fun getRawSlot(key: String): String? = settings.get(key).takeIf { it.isNotEmpty() }
+
+    override suspend fun setRawSlot(key: String, value: String) = settings.set(key, value)
     private val metaTubeTokensByAccount = MutableStateFlow<Map<String, MutableStateFlow<String?>>>(emptyMap())
 
     private fun metaTubeTokenState(account: String): MutableStateFlow<String?> {

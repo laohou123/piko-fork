@@ -357,6 +357,14 @@ class SessionManager(private val context: Context) : PikoUserPreferences {
         }
     }
 
+    override suspend fun getRawSlot(key: String): String? = preloadMainPreferences()[stringPreferencesKey(key)]
+
+    override suspend fun setRawSlot(key: String, value: String) {
+        cachedMainPreferences = context.dataStore.edit { preferences ->
+            preferences[stringPreferencesKey(key)] = value
+        }
+    }
+
     override val autoDetectClipboardLinksFlow: Flow<Boolean> = preference { it[PreferencesKeys.AUTO_DETECT_CLIPBOARD_LINKS] ?: false }
 
     override suspend fun setAutoDetectClipboardLinks(enabled: Boolean) {

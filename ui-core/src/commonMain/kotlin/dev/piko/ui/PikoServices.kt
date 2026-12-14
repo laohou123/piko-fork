@@ -156,6 +156,10 @@ class PikoServices(
     val preferences: PikoUserPreferences =
         cacheStore?.let { AccountScopedPreferences(platformPreferences, clientManager, it) } ?: platformPreferences
 
+    /** 播放器关键帧标记：按内容标识（优先 gcid）存时间点，图片由各端自己落文件。 */
+    val keyframeMarks: dev.piko.shared.media.player.KeyframeMarkStore =
+        dev.piko.shared.media.player.KeyframeMarkStore(preferences)
+
     val driveRepository: DriveRepository = DriveRepository(
         clientManager,
         preferences,

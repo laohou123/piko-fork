@@ -78,6 +78,8 @@ import dev.piko.shared.media.player.PlayerScreenState
 import dev.piko.shared.media.player.SubtitleStylePrefs
 import io.github.nihildigit.pikpak.FileStat
 import java.io.File
+import androidx.compose.runtime.collectAsState
+import dev.piko.ui.format.formatDurationMillis
 
 /**
  * Android 播放器。取流策略、续播与重连在共用的 [PlayerScreenState]，播放后端是 libmpv，
@@ -540,7 +542,25 @@ fun MediampVideoPlayerScreen(
         }
     }
 
-    CompositionLocalProvider(LocalPlayerLayoutPrefs provides playerLayoutPrefs) {
+    // 关键帧标记：优先按内容哈希（gcid）存，改名、移动目录、重新引用都不丢；拿不到时退回 fileId
+    val keyframeMediaKey = remember(state.fileId, state.storyboardSource?.gcid) {
+        state.storyboardSource?.gcid?.takeIf { it.isNotBlank() } ?: state.fileId.takeIf { it.isNotBlank() }
+    }
+    val keyframeImageStore = remember(backend, context) {
+        AndroidKeyframeImageStore(context.filesDir) { backend.videoSurfaceView }
+    }
+    val keyframeMarksFlow = remember(keyframeMediaKey) {
+        services.keyframeMarks.marks(keyframeMediaKey.orEmpty())
+    }
+    val keyframeMarks by keyframeMarksFlow.collectAsState()
+    LaunchedEffect(keyframeMediaKey) {
+        keyframeMediaKey?.let { services.keyframeMarks.ensureLoaded(it) }
+    }
+
+    CompositionLocalProvider(
+        LocalPlayerLayoutPrefs provides playerLayoutPrefs,
+        LocalKeyframeImageStore provides keyframeImageStore,
+    ) {
         Box(modifier.fillMaxSize().background(Color.Black)) {
             if (state.isImage) {
                 AsyncImage(
@@ -697,6 +717,49 @@ fun MediampVideoPlayerScreen(
                     // 「音轨与字幕」里的网盘字幕行带删除：先卸轨道再删文件，见 state.deleteDriveSubtitle
                     driveSubtitleFiles = state.driveSubtitleFiles,
                     onDeleteDriveSubtitle = state::deleteDriveSubtitle,
+                    // 关键帧标记：左侧悬浮按钮，长按打点。截图在后台抓，抓不到只记时间点
+                    keyframeMediaKey = keyframeMediaKey,
+                    keyframeMarks = keyframeMarks,
+                    onAddKeyframe = keyframeMediaKey?.let { mediaKey ->
+                        {
+                            scope.launch {
+                                val position = state.positionMillis
+                                val mark = services.keyframeMarks.add(mediaKey, position)
+                                if (mark == null) {
+                                    snackbarHostState.showSnackbar(
+                                        tr(
+                                            "标记已达 100 个，先删掉几个",
+                                            "100 marks reached, delete some first",
+                                            "マークが 100 個に達しました。先に削除してください",
+                                            "마크가 100개에 도달했습니다. 먼저 삭제하세요",
+                                            "標記已達 100 個，先刪掉幾個",
+                                        ),
+                                        withDismissAction = true,
+                                    )
+                                } else {
+                                    if (!mark.hasImage) {
+                                        val captured = keyframeImageStore.capture(mediaKey, mark.id, position)
+                                        if (captured != null) {
+                                            services.keyframeMarks.setHasImage(mediaKey, mark.id, true)
+                                        }
+                                    }
+                                    val label = formatDurationMillis(mark.positionMillis, padHours = true)
+                                    snackbarHostState.showSnackbar(
+                                        tr("已标记 $label", "Marked $label", "$label をマークしました", "$label 마크됨", "已標記 $label"),
+                                        withDismissAction = true,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    onRemoveKeyframe = keyframeMediaKey?.let { mediaKey ->
+                        { markId ->
+                            scope.launch {
+                                services.keyframeMarks.remove(mediaKey, markId)
+                                keyframeImageStore.delete(mediaKey, markId)
+                            }
+                        }
+                    },
                 )
             }
         }

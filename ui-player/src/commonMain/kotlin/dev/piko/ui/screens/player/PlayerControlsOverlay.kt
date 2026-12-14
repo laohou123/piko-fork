@@ -5,6 +5,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -68,6 +71,7 @@ import androidx.compose.ui.unit.toSize
 import dev.piko.data.auth.PlayerGestureDefaults
 import dev.piko.shared.i18n.tr
 import dev.piko.shared.media.player.DEFAULT_DOUBLE_TAP_SEEK_SECONDS
+import dev.piko.shared.media.player.KeyframeMark
 import dev.piko.shared.media.player.MediaTrack
 import dev.piko.shared.media.player.AiSubtitleUiState
 import dev.piko.shared.media.player.DriveSubtitleFile
@@ -173,6 +177,15 @@ fun MobilePlayerControls(
     onSwitchToListen: (() -> Unit)? = null,
     autoResolvedQuality: String? = null,
     scrubFrameCache: ScrubFrameCache? = null,
+    /**
+     * 关键帧标记：媒体标识（优先 gcid，取不到时用 fileId）。为空表示当前媒体不支持标记，
+     * 左侧按钮整个不出现——图片浏览、听视频这类没有时间轴概念的场合由调用方传 null。
+     */
+    keyframeMediaKey: String? = null,
+    keyframeMarks: List<KeyframeMark> = emptyList(),
+    /** 长按按钮时打点。由调用方负责抓图与写存储，控件层只管触发。 */
+    onAddKeyframe: (() -> Unit)? = null,
+    onRemoveKeyframe: ((String) -> Unit)? = null,
     originalSubtitleHints: List<OriginalSubtitleTrackInfo> = emptyList(),
     aiSubtitleState: AiSubtitleUiState = AiSubtitleUiState(),
     onToggleAiSubtitles: ((Boolean) -> Unit)? = null,
@@ -956,6 +969,73 @@ fun MobilePlayerControls(
                 // 常驻开启会在画面正中形成不可见盲区，吞掉长按倍速、单击唤出与双击暂停）。
                 modifier = Modifier.align(Alignment.Center).hoverable(controlsHover, enabled = centerInteractive),
             )
+
+            // 关键帧标记：与右侧锁定键对称的左中悬浮按钮，面板从按钮右侧横向展开
+            var keyframePanelOpen by remember(keyframeMediaKey) { mutableStateOf(false) }
+            val keyframeEnabled = keyframeMediaKey != null && onAddKeyframe != null && errorMessage == null
+            LaunchedEffect(ui.isLocked, keyframeEnabled) {
+                // 锁屏或换片时面板不该留在画面上
+                if (ui.isLocked || !keyframeEnabled) keyframePanelOpen = false
+            }
+            if (keyframeEnabled) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))
+                        .padding(start = 16.dp)
+                        .hoverable(controlsHover),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AnimatedVisibility(
+                        visible = ui.controlsVisible && !modalOverlayOpen && !speedController.active,
+                        enter = fadeIn(motion.defaultEffectsSpec()),
+                        exit = fadeOut(motion.fastEffectsSpec()),
+                    ) {
+                        KeyframeToggle(
+                            count = keyframeMarks.size,
+                            expanded = keyframePanelOpen,
+                            onToggle = {
+                                keyframePanelOpen = !keyframePanelOpen
+                                ui.interacted()
+                            },
+                            onLongPress = {
+                                // 长按直接打点：不打断播放，也不占画面
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                keyframePanelOpen = false
+                                onAddKeyframe?.invoke()
+                                ui.interacted()
+                            },
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = keyframePanelOpen && ui.controlsVisible && !modalOverlayOpen,
+                        enter = expandHorizontally(motion.defaultSpatialSpec()) + fadeIn(motion.defaultEffectsSpec()),
+                        exit = shrinkHorizontally(motion.fastSpatialSpec()) + fadeOut(motion.fastEffectsSpec()),
+                    ) {
+                        KeyframeStrip(
+                            marks = keyframeMarks,
+                            // 面板关着时不订阅播放位置，免得每条进度更新都把控件层拉起来重组一遍
+                            currentPositionMillis = if (keyframePanelOpen) readPositionMillis() else 0L,
+                            mediaKey = keyframeMediaKey.orEmpty(),
+                            imageStore = LocalKeyframeImageStore.current,
+                            frameAt = { millis -> scrubFrameCache?.frameAt(millis) },
+                            frameRevision = if (keyframePanelOpen) (scrubFrameCache?.revision ?: 0) else 0,
+                            onSeek = { target ->
+                                keyframePanelOpen = false
+                                ui.interacted()
+                                onSeek(target)
+                            },
+                            onRemove = { markId -> onRemoveKeyframe?.invoke(markId) },
+                            onAddCurrent = {
+                                onAddKeyframe?.invoke()
+                                ui.interacted()
+                            },
+                            modifier = Modifier.padding(start = 8.dp),
+                            maxHeight = with(LocalDensity.current) { (windowSize.height * 0.62f).toDp() },
+                        )
+                    }
+                }
+            }
 
             // 锁屏键：若用户已在顶/底栏放置 Lock 则未锁定时不重复显示悬浮锁（严格 DRY）；已锁定时常驻右侧解锁入口
             AnimatedVisibility(

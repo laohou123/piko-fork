@@ -78,6 +78,13 @@ internal class MpvPlaybackBackend(
     override val playbackGeneration: Long get() = feedback.generation
     override val bufferSnapshot get() = feedback.snapshot
 
+    /**
+     * 当前全屏播放挂着的 SurfaceView，打关键帧时对它做 PixelCopy 拷一帧。
+     * 听视频模式与纯音频不挂画面，这时为 null——截图自然失败，面板退回雪碧图。
+     */
+    @Volatile
+    internal var videoSurfaceView: SurfaceView? = null
+
     override var positionMillis by mutableLongStateOf(0L)
         private set
     override var durationMillis by mutableLongStateOf(0L)

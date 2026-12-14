@@ -34,7 +34,10 @@ internal fun MpvVideoSurface(
     } else {
         // 双指缩放用 SurfaceControl 合成，控件销毁时解绑，避免把已销毁的视图留在事务里
         DisposableEffect(backend) {
-            onDispose { backend.detachZoomSurface() }
+            onDispose {
+                backend.detachZoomSurface()
+                backend.videoSurfaceView = null
+            }
         }
         AndroidView(
             factory = { context ->
@@ -44,6 +47,8 @@ internal fun MpvVideoSurface(
                 }
                 val surfaceView = SurfaceView(context).apply { holder.addCallback(SurfaceBridge(backend, cover)) }
                 backend.attachZoomSurface(surfaceView)
+                // 关键帧截图要从这块 SurfaceView 拷像素，见 AndroidKeyframeImageStore
+                backend.videoSurfaceView = surfaceView
                 FrameLayout(context).apply {
                     addView(surfaceView, MATCH_PARENT, MATCH_PARENT)
                     addView(cover, MATCH_PARENT, MATCH_PARENT)

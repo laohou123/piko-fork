@@ -636,6 +636,14 @@ interface PikoUserPreferences {
     suspend fun setMetaTubeTokenFor(account: String, token: String) {
         if (account.isNotBlank()) setMetaTubeToken(token)
     }
+
+    /**
+     * 通用字符串槽位，给播放器关键帧标记这类「按内容存一串结构化数据」的零散需求用。
+     * 值由调用方自己编码；不参与设置同步，换设备不带过去（标记跟着本机内容走）。
+     * 默认实现不持久化，测试与截图环境够用。
+     */
+    suspend fun getRawSlot(key: String): String? = null
+    suspend fun setRawSlot(key: String, value: String) {}
 }
 
 /** 没选过并发时的默认值：比早期的 3/4 翻倍，又不至于把免费额度打到限流。 */

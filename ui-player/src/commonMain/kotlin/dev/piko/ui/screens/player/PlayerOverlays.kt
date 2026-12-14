@@ -71,6 +71,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.offset
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.unit.sp
 
 /**
  * 竖屏放横屏片子时的全屏入口，落在画面下方的黑边里。
@@ -251,6 +260,83 @@ internal fun LockToggle(
             imageVector = if (isLocked) Icons.Filled.Lock else Icons.Filled.LockOpen,
             contentDescription = if (isLocked) tr("解锁屏幕", "Unlock screen", "画面ロックを解除", "화면 잠금 해제", "解除螢幕鎖定") else tr("锁定屏幕", "Lock screen", "画面をロック", "화면 잠금", "鎖定螢幕"),
         )
+    }
+}
+
+/**
+ * 画面左侧的关键帧按钮，与右侧锁定键对称：
+ * - 点按展开/收起标记面板；
+ * - 长按直接给当前时间打一个点（不用先开面板），带数量角标。
+ */
+@Composable
+internal fun KeyframeToggle(
+    count: Int,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onLongPress: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier) {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = if (expanded) {
+                MaterialTheme.colorScheme.secondary
+            } else {
+                MaterialTheme.colorScheme.secondaryContainer
+            },
+            contentColor = if (expanded) {
+                MaterialTheme.colorScheme.onSecondary
+            } else {
+                MaterialTheme.colorScheme.onSecondaryContainer
+            },
+            modifier = Modifier
+                .size(40.dp)
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = { onToggle() },
+                        onLongPress = { onLongPress() },
+                    )
+                }
+                .semantics {
+                    role = Role.Button
+                    onClick(label = null) {
+                        onToggle()
+                        true
+                    }
+                },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = if (expanded) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                    contentDescription = tr(
+                        "关键帧标记",
+                        "Keyframe marks",
+                        "キーフレームマーク",
+                        "키프레임 마크",
+                        "關鍵幀標記",
+                    ),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+        if (count > 0) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(x = 5.dp, y = (-5).dp)
+                    .size(16.dp)
+                    .background(MaterialTheme.colorScheme.error, RoundedCornerShape(percent = 50)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (count > 99) "99+" else count.toString(),
+                    color = MaterialTheme.colorScheme.onError,
+                    fontSize = if (count > 9) 8.sp else 9.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
     }
 }
 
