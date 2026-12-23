@@ -96,6 +96,9 @@ import dev.piko.ui.resources.player_restore
 import dev.piko.ui.screens.player.ListenScreen
 import dev.piko.ui.screens.player.LocalPlayerLayoutPrefs
 import dev.piko.ui.screens.player.MobilePlayerControls
+import dev.piko.ui.screens.player.PlayerAiAndTranslateUi
+import dev.piko.ui.screens.player.PlayerCalibrationUi
+import dev.piko.ui.screens.player.PlayerSubtitleOnlineUi
 import dev.piko.ui.workbench.ShortcutsDialog
 import dev.piko.desktop.AwtDialogs
 import dev.piko.ui.screens.player.rememberPlayerFileActions
@@ -104,11 +107,16 @@ import dev.piko.ui.screens.player.PlayerLevelControl
 import dev.piko.ui.screens.player.PlayerTheme
 import dev.piko.ui.screens.player.CustomizablePlayerTopBar
 import dev.piko.ui.screens.player.PlayerWindowActions
+import dev.piko.ui.screens.player.SubtitleCalibrationDialogsHost
 import dev.piko.ui.screens.player.rememberScrubFrameCache
+import dev.piko.ui.screens.player.rememberSubtitleCalibrationHostController
 import dev.piko.ui.screens.player.playlistOf
 import dev.piko.ui.screens.player.siblingMedia
 import dev.piko.ui.theme.Appearance
 import dev.piko.ui.theme.LocalWindowVisible
+import dev.piko.ui.components.PikoSnackbarHost
+import dev.piko.ui.components.showBrief
+import dev.piko.ui.components.showError
 import dev.piko.ui.theme.PikoTheme
 import dev.piko.shared.media.player.PLAYER_SUBTITLE_EXTENSIONS
 import dev.piko.shared.media.player.isPlayerSubtitleName
@@ -196,7 +204,8 @@ fun VideoPlayerWindow(
     )
     val closeScope = rememberCoroutineScope()
     var closeRequested by remember { mutableStateOf(false) }
-    val requestClose: () -> Unit = {
+    var closeGuard by remember { mutableStateOf<((() -> Unit) -> Unit)?>(null) }
+    val performClose: () -> Unit = {
         if (!closeRequested) {
             closeRequested = true
             if (isMacOs && windowState.placement == WindowPlacement.Fullscreen) {
@@ -209,6 +218,14 @@ fun VideoPlayerWindow(
             } else {
                 onClose()
             }
+        }
+    }
+    val requestClose: () -> Unit = {
+        val guard = closeGuard
+        if (guard != null) {
+            guard(performClose)
+        } else {
+            performClose()
         }
     }
     // 换集或覆盖窗口后标题跟着当前这集走
@@ -374,6 +391,7 @@ fun VideoPlayerWindow(
                             if (!inFullscreen && turnWindow(window, windowState)) windowTurned = !windowTurned
                         },
                         onClose = requestClose,
+                        registerCloseGuard = { closeGuard = it },
                         registerKeyFallback = { fallbackKeyHandler = it },
                         modifier = Modifier.trackInputModality().trackPointerSource(pointerSource),
                     )
@@ -433,6 +451,7 @@ private fun VideoPlayerContent(
     onTitleChange: (String) -> Unit,
     onQuarterTurn: () -> Unit,
     onClose: () -> Unit,
+    registerCloseGuard: (((() -> Unit) -> Unit)?) -> Unit = {},
     registerKeyFallback: (((KeyEvent) -> Boolean)?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -500,6 +519,20 @@ private fun VideoPlayerContent(
             onPersistAiSubtitleOnDemand = { services.preferences.setAiSubtitleOnDemand(it) },
             initialAiSubtitleSavedSeconds = initialSnapshot.aiSubtitleSavedSeconds,
             onAddAiSubtitleSavedSeconds = { services.preferences.addAiSubtitleSavedSeconds(it) },
+            calibrationStore = services.subtitleCalibrations,
+            driveSubtitleSaver = services.driveSubtitleSaver,
+            resolveVideoParentId = { vid ->
+                services.driveRepository.knownParentOf(vid)
+                    ?: services.driveRepository.knownFile(vid)?.parentId
+                    ?: services.driveRepository.locateFolder(vid).getOrNull()?.lastOrNull()?.id
+                    ?: services.driveRepository.getFileDetail(vid).getOrNull()?.parentId
+            },
+            isTargetFolderLocked = { account, folderId ->
+                folderId in services.receivingActivity.exclusiveRoots(account)
+            },
+            openLocalRandomAccess = { path ->
+                runCatching { dev.piko.shared.media.LocalFileRandomAccessSource(path) }.getOrNull()
+            },
         )
     }
     val aiSubtitleState by state.aiSubtitleState.collectAsState()
@@ -516,6 +549,7 @@ private fun VideoPlayerContent(
         backend.setSubtitleStyle(subtitleStyle)
     }
     val snackbarHostState = remember { SnackbarHostState() }
+    var playerBusyMessage by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(request, requestGeneration) {
         // 主界面给的只有视频，字幕文件总要自己列一次目录取；传入 currentFileId 以在单文件队列时回落到当前文件夹队列
@@ -535,6 +569,19 @@ private fun VideoPlayerContent(
 
     ObserveMessages(state.messages, snackbarHostState)
 
+    val platform = LocalPikoPlatform.current
+    val calibrationHost = rememberSubtitleCalibrationHostController(
+        state = state,
+        scope = scope,
+        snackbarHostState = snackbarHostState,
+        platform = platform,
+        localExportDirProvider = { state.resolvedLocalPath?.let { File(it).parent } },
+    )
+    DisposableEffect(calibrationHost) {
+        registerCloseGuard { proceed -> calibrationHost.guardUnsavedOnlineBefore(proceed) }
+        onDispose { registerCloseGuard(null) }
+    }
+
     // Linux 上 MediaMP 的画面经 GLX 与 Skiko 共享纹理，Skiko 退到软件渲染时（没有硬件 OpenGL，llvmpipe 也被它拒绝）
     // 画面一直是黑的，打开也不返回。说一句原因，免得用户对着黑屏等。渲染方式在窗口头几帧里才定下来
     if (isLinux) {
@@ -542,7 +589,7 @@ private fun VideoPlayerContent(
             delay(2_000)
             if (window.renderApi.name.startsWith("SOFTWARE") && !hasActiveLinuxVideoSurface(backend.player)) {
                 PikoLog.w("Player", "Skiko is using ${window.renderApi} and GLX fallback surface is unavailable; unable to render video on Linux")
-                snackbarHostState.showSnackbar(tr("未检测到可用的硬件 OpenGL，无法渲染视频画面。请检查显卡驱动程序。", "Hardware OpenGL is unavailable; unable to render video. Check your graphics driver.", "利用可能なハードウェアOpenGLがないため映像を描画できません。グラフィックスドライバーを確認してください。", "사용 가능한 하드웨어 OpenGL이 없어 동영상을 렌더링할 수 없습니다. 그래픽 드라이버를 확인해 주세요.", "未偵測到可用的硬體 OpenGL，無法繪製影片畫面。請檢查顯示卡驅動程式。"), withDismissAction = true)
+                snackbarHostState.showError(tr("未检测到可用的硬件 OpenGL，无法渲染视频画面。请检查显卡驱动程序。", "Hardware OpenGL is unavailable; unable to render video. Check your graphics driver.", "利用可能なハードウェアOpenGLがないため映像を描画できません。グラフィックスドライバーを確認してください。", "사용 가능한 하드웨어 OpenGL이 없어 동영상을 렌더링할 수 없습니다. 그래픽 드라이버를 확인해 주세요.", "未偵測到可用的硬體 OpenGL，無法繪製影片畫面。請檢查顯示卡驅動程式。"))
             }
         }
     }
@@ -695,7 +742,7 @@ private fun VideoPlayerContent(
                 registerKeyFallback = registerKeyFallback,
                 modifier = Modifier.fillMaxSize(),
             )
-            SnackbarHost(
+            PikoSnackbarHost(
                 hostState = snackbarHostState,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp),
             )
@@ -729,13 +776,16 @@ private fun VideoPlayerContent(
                         if (isPlayerSubtitleName(file.name)) {
                             state.addLocalSubtitle(videoFileId, file.absolutePath, file.name)
                         } else {
-                            snackbarHostState.showSnackbar(tr("不支持此字幕格式", "Unsupported subtitle format", "未対応の字幕形式です", "지원하지 않는 자막 형식입니다", "不支援此字幕格式"), withDismissAction = true)
+                            snackbarHostState.showError(tr("不支持此字幕格式", "Unsupported subtitle format", "未対応の字幕形式です", "지원하지 않는 자막 형식입니다", "不支援此字幕格式"))
                         }
                     }
                 }
             }
             val pickDriveSubtitle: (FileStat) -> Unit = remember(state) {
                 { file -> state.addDriveSubtitle(file.id, file.name) }
+            }
+            val mountOnlineSubtitle: (String, String, ByteArray, String?) -> Unit = remember(state) {
+                { forFileId, name, utf8Bytes, language -> state.addOnlineSubtitle(forFileId, name, utf8Bytes, language) }
             }
             val handleSubtitleStylePreview: (SubtitleStylePrefs) -> Unit = remember(backend) {
                 { backend.setSubtitleStyle(it) }
@@ -748,7 +798,6 @@ private fun VideoPlayerContent(
                 }
             }
 
-            val platform = LocalPikoPlatform.current
             val scrubFrameCache = rememberScrubFrameCache(
                 state = state,
                 storyboardCache = services.storyboardCache,
@@ -773,16 +822,9 @@ private fun VideoPlayerContent(
                 currentQuality = state.currentQuality,
                 autoResolvedQuality = state.autoResolvedQuality,
                 scrubFrameCache = scrubFrameCache,
-                originalSubtitleHints = state.originalSubtitleHints,
-                aiSubtitleState = aiSubtitleState,
-                onToggleAiSubtitles = state::setAiSubtitlesEnabled,
-                onSelectAiSubtitleLanguage = state::selectAiSubtitleLanguage,
-                onToggleAiSubtitleOnDemand = state::setAiSubtitleOnDemand,
                 errorMessage = state.errorMessage,
                 resumedFromMillis = state.resumedFromMillis,
                 onPlayPause = state::togglePlayPause,
-                onPausePlayback = state::pause,
-                onResumePlayback = state::play,
                 onSeek = state::seekTo,
                 onSpeedChange = state::setSpeed,
                 onAspectRatioChange = state::setAspectRatio,
@@ -798,9 +840,9 @@ private fun VideoPlayerContent(
                 currentFileId = state.fileId,
                 hasPrevious = state.previousEntry != null,
                 hasNext = state.nextEntry != null,
-                onPrevious = state::playPrevious,
-                onNext = state::playNext,
-                onSelectEntry = state::playEntry,
+                onPrevious = { calibrationHost.guardUnsavedOnlineBefore { state.playPrevious() } },
+                onNext = { calibrationHost.guardUnsavedOnlineBefore { state.playNext() } },
+                onSelectEntry = { entry -> calibrationHost.guardUnsavedOnlineBefore { state.playEntry(entry) } },
                 hideEpisodeThumbnails = isSpoilerBlurEnabled,
                 seekStepSeconds = seekStepSeconds,
                 onSeekStepChange = handleSeekStepChange,
@@ -816,22 +858,64 @@ private fun VideoPlayerContent(
                 volume = volume,
                 seekThumbOnHoverOnly = true,
                 idleCursor = BlankPointerIcon,
-                snackbarHost = { SnackbarHost(snackbarHostState) },
-                fileActions = rememberPlayerFileActions(state.fileId, state.isLocalPlayback) { message ->
-                    scope.launch { snackbarHostState.showSnackbar(message, withDismissAction = true) }
+                snackbarHost = { PikoSnackbarHost(snackbarHostState, busyMessage = playerBusyMessage) },
+                fileActions = rememberPlayerFileActions(
+                    fileId = state.fileId,
+                    isLocalPlayback = state.isLocalPlayback,
+                    onBusyChange = { playerBusyMessage = it },
+                ) { message ->
+                    scope.launch { snackbarHostState.showBrief(message) }
                 },
                 rotationDegrees = state.rotationDegrees.takeIf { state.supportsRotation },
                 onRotationChange = handleRotationChange,
                 onPickLocalSubtitle = pickLocalSubtitle.takeIf { state.canAddSubtitle },
                 onPickDriveSubtitle = pickDriveSubtitle.takeIf { state.canAddSubtitle },
-                subtitleStyle = subtitleStyle,
-                onSubtitleStylePreview = handleSubtitleStylePreview,
-                onSubtitleStyleChange = handleSubtitleStyleChange,
                 registerKeyFallback = registerKeyFallback,
                 windowActions = windowActions,
                 onSwitchToListen = { listenMode = true },
+                subtitleOnlineUi = PlayerSubtitleOnlineUi(
+                    subtitleDelayMillis = state.subtitleDelayMillis,
+                    onSubtitleDelayChange = if (state.supportsSubtitleDelay) state::setSubtitleDelay else null,
+                    videoGcid = state.currentGcid,
+                    onMountOnlineSubtitle = mountOnlineSubtitle.takeIf { state.canAddSubtitle && services.onlineSubtitles != null },
+                    subtitleStyle = subtitleStyle,
+                    supportsVideoSubtitleStyle = backend.supportsSubtitleStyle,
+                    onSubtitleStylePreview = handleSubtitleStylePreview,
+                    onSubtitleStyleChange = handleSubtitleStyleChange,
+                ),
+                aiSubtitleUi = PlayerAiAndTranslateUi(
+                    originalSubtitleHints = state.originalSubtitleHints,
+                    aiSubtitleState = aiSubtitleState,
+                    onToggleAiSubtitles = state::setAiSubtitlesEnabled,
+                    onSelectAiSubtitleLanguage = state::selectAiSubtitleLanguage,
+                    onToggleAiSubtitleOnDemand = state::setAiSubtitleOnDemand,
+                    onPausePlayback = state::pause,
+                    onResumePlayback = state::play,
+                ),
+                calibrationUi = PlayerCalibrationUi(
+                    calibrationSession = state.calibrationSession,
+                    saveActionKind = state.activeSubtitleSaveActionKind,
+                    isSavingSubtitle = state.isSavingSubtitleToDrive,
+                    onSaveOrExportSubtitle = calibrationHost::triggerSaveOrExport,
+                    onResetCalibration = state::resetSubtitleCalibration,
+                    calibrationCues = state.calibrationCues,
+                    isLoadingCalibrationCues = state.isLoadingCalibrationCues,
+                    availableReferenceSubtitles = state.availableReferenceSubtitles,
+                    subToSubState = state.subToSubAlignmentState,
+                    vadAlignmentState = state.vadAlignmentState,
+                    onLoadCalibrationCues = state::loadCalibrationCues,
+                    onAlignSubtitleToCue = state::alignSubtitleToCue,
+                    onAddSubtitleCalibrationAnchor = { state.addSubtitleCalibrationAnchor() },
+                    onRemoveSubtitleCalibrationAnchor = state::removeSubtitleCalibrationAnchor,
+                    onApplySubtitleRatePreset = state::applySubtitleRatePreset,
+                    onRunSubToSubAlignment = state::alignSubtitleWithReference,
+                    onRunVadAlignment = state::alignSubtitleWithVad,
+                    onCancelVadAlignment = state::cancelVadSubtitleAlignment,
+                    onApplyAlignmentCandidate = state::applySubtitleAlignmentCandidate,
+                ),
             )
         }
+        SubtitleCalibrationDialogsHost(controller = calibrationHost, state = state)
     }
 }
 

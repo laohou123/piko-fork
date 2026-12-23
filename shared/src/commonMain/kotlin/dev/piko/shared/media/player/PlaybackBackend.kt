@@ -84,6 +84,7 @@ interface PlaybackBackend {
     fun addSubtitle(subtitle: ExternalSubtitle) = Unit
 
 
+
     /**
      * 挂一条外挂字幕但不改当前选中的轨道：文件里内封字幕已经选中的，补挂时不能把它顶掉。
      *
@@ -93,16 +94,27 @@ interface PlaybackBackend {
     fun addSubtitleWithoutSelecting(subtitle: ExternalSubtitle) = addSubtitle(subtitle)
 
     /**
-     * 卸下一条外挂字幕。[trackId] 来自 [subtitleTracks]，只有 [MediaTrack.isExternal]
-     * 的轨道能卸（容器内自带的字幕属于文件本身，不归这里管）。
+     * 卸下指定的外挂字幕轨（热替换防轨道堆积）。
      *
-     * 用于「字幕文件被删掉」之后：不卸的话画面还在用那份已经取不到的流。
+     * 删网盘字幕时也走这里：先卸轨道再删文件，否则画面还在用那份取不到的流。
+     * [id] 来自 [subtitleTracks]，只有 [MediaTrack.isExternal] 的轨道能卸
+     * （容器内自带的字幕属于文件本身，不归这里管）；不支持的后端安全空实现。
      */
-    fun removeSubtitle(trackId: String) = Unit
+    fun removeSubtitle(id: String) = Unit
+
+    /** 是否支持实时自定义视频内嵌/外挂字幕外观（mpv 后端为 true，系统原生 AVPlayer 等为 false）。 */
+    val supportsSubtitleStyle: Boolean get() = false
 
     /** 实时更新字幕外观（底色、字体、字号、纵向位置与 ASS 覆盖），播放期间即时生效。 */
     fun setSubtitleStyle(style: SubtitleStylePrefs) = Unit
 
+    /** 是否支持实时调节字幕时间偏移。 */
+    val supportsSubtitleDelay: Boolean get() = false
+
+    /**
+     * 设置字幕时间偏移（毫秒）。正值表示字幕延后显示，负值表示提前显示；0 表示原始同步。
+     */
+    fun setSubtitleDelay(delayMillis: Long) = Unit
 
     /** 为 false 时控件不给旋转入口。 */
     val supportsRotation: Boolean get() = false
@@ -185,6 +197,7 @@ data class MediaTrack(
     val externalFilename: String? = null,
     val codec: String? = null,
     val isImage: Boolean = false,
+    val streamIndex: Int? = null,
 )
 
 /** 随视频一起加载的外挂字幕。[url] 是后端能直接读的地址，[title] 用来在列表里区分。 */
@@ -231,4 +244,33 @@ data class VideoCropRegion(
     val height: Float get() = (safeBottom - safeTop).coerceIn(0.05f, 1f)
     val centerX: Float get() = ((safeLeft + safeRight) * 0.5f).coerceIn(0f, 1f)
     val centerY: Float get() = ((safeTop + safeBottom) * 0.5f).coerceIn(0f, 1f)
+}
+
+const val SUBTITLE_DELAY_MIN_MILLIS: Long = -600_000L
+const val SUBTITLE_DELAY_MAX_MILLIS: Long = 600_000L
+
+fun clampSubtitleDelayMillis(delayMillis: Long): Long =
+    delayMillis.coerceIn(SUBTITLE_DELAY_MIN_MILLIS, SUBTITLE_DELAY_MAX_MILLIS)
+
+fun formatMpvSubtitleDelaySeconds(delayMillis: Long): String {
+    val clamped = clampSubtitleDelayMillis(delayMillis)
+    if (clamped == 0L) return "0"
+    val sign = if (clamped < 0L) "-" else ""
+    val absMs = kotlin.math.abs(clamped)
+    val sec = absMs / 1000L
+    val ms = (absMs % 1000L).toString().padStart(3, '0')
+    return "$sign$sec.$ms"
+}
+
+fun formatSubtitleDelayDisplay(delayMillis: Long): String {
+    val clamped = clampSubtitleDelayMillis(delayMillis)
+    val tenths = if (clamped >= 0L) {
+        (clamped + 50L) / 100L
+    } else {
+        -((kotlin.math.abs(clamped) + 50L) / 100L)
+    }
+    if (tenths == 0L) return "0.0 s"
+    val sign = if (tenths > 0L) "+" else "-"
+    val absTenths = kotlin.math.abs(tenths)
+    return "$sign${absTenths / 10L}.${absTenths % 10L} s"
 }

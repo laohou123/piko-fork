@@ -44,14 +44,14 @@ internal fun PlaybackQualityDialog(
     title: String = tr("播放画质", "Playback quality", "再生画質", "재생 화질", "播放畫質"),
     description: String = if (showAutoOption) {
         tr(
-            "「自动」会按当前网速与倍速动态升降画质；选择原画或固定画质上限时不会自动切档。超出所选上限时选用较低档转码，无匹配转码时播放原画。可在播放时随时切换。",
-            "Auto adapts quality to network throughput and playback speed. Original or a fixed cap never switches automatically; when a cap is exceeded, a lower transcode is used (or Original if none fits). Switchable during playback.",
-            "「自動」は回線速度と再生速度に応じて画質を自動調整します。オリジナルや上限を指定した場合は自動切替しません。上限を超える場合は低い変換ストリームを、該当がない場合はオリジナルを再生します。再生中も切り替え可能です。",
-            "'자동'은 네트워크 속도와 재생 속도에 맞춰 화질을 조절합니다. 원본 또는 고정 한도를 선택하면 자동 전환되지 않습니다. 한도를 초과하면 더 낮은 변환 화질을, 적합한 화질이 없으면 원본을 재생합니다. 재생 중에도 변경할 수 있습니다.",
-            "「自動」會依目前網速與倍速動態升降畫質；選擇原畫或固定上限時不會自動切換。超出所選上限時選用較低檔轉碼，無相符轉碼時播放原畫。可於播放時隨時切換。",
+            "「自动」会按当前网速与倍速动态升降画质；选择原画或固定画质上限时不会自动切档。所选上限内没有对应档位时，会逐级选最接近的转码档（先找更低的，没有就找更高一档），完全没有转码时播放原画。可在播放时随时切换。",
+            "Auto adapts quality to network throughput and playback speed. Original or a fixed cap never switches automatically; if no transcode matches the cap, the closest available transcode is used (lower first, then the next higher one), and Original only when there is no transcode at all. Switchable during playback.",
+            "「自動」は回線速度と再生速度に応じて画質を自動調整します。オリジナルや上限を指定した場合は自動切替しません。上限に合う変換ストリームが無い場合は最も近い変換ストリームを選び（低い方を優先し、無ければ一段上の高い方）、変換ストリームが全く無い場合のみオリジナルを再生します。再生中も切り替え可能です。",
+            "'자동'은 네트워크 속도와 재생 속도에 맞춰 화질을 조절합니다. 원본 또는 고정 한도를 선택하면 자동 전환되지 않습니다. 한도에 맞는 변환 화질이 없으면 가장 가까운 변환 화질을 선택하며(낮은 쪽 우선, 없으면 바로 위 화질), 변환 화질이 아예 없을 때만 원본을 재생합니다. 재생 중에도 변경할 수 있습니다.",
+            "「自動」會依目前網速與倍速動態升降畫質；選擇原畫或固定上限時不會自動切換。所選上限內沒有對應檔位時，會逐級選最接近的轉碼檔（先找更低的，沒有就找更高一檔），完全沒有轉碼時播放原畫。可於播放時隨時切換。",
         )
     } else {
-        tr("超出所选画质上限时自动选用较低档位转码；无匹配转码时播放原画。可在播放时随时切换。", "Uses a lower transcode when the selected quality is exceeded, or plays the original if none fits. Switchable during playback.", "選択した画質を超える場合は低い画質の変換ストリームを使用し、該当がない場合はオリジナルを再生します。再生中も切り替え可能です。", "선택한 화질을 초과하면 더 낮은 변환 화질을 재생하며, 적합한 화질이 없으면 원본을 재생합니다. 재생 중에도 변경할 수 있습니다.", "超出所選畫質上限時自動選用較低檔位轉碼；無相符轉碼時播放原畫。可於播放時隨時切換。")
+        tr("所选画质上限内没有对应档位时，先选更低的最高档，没有就选最接近的更高一档；完全没有转码时播放原画。可在播放时随时切换。", "If no transcode matches the selected cap, uses the highest lower one, or the closest higher one when none is lower; plays the original only when no transcode exists. Switchable during playback.", "選択した画質上限に合う変換ストリームが無い場合は、より低い最高のものを、無ければ最も近い一段上のものを使用し、変換ストリームが全く無い場合のみオリジナルを再生します。再生中も切り替え可能です。", "선택한 화질 한도에 맞는 변환 화질이 없으면 더 낮은 쪽 최고 화질을, 없으면 가장 가까운 한 단계 위 화질을 사용하며, 변환 화질이 전혀 없을 때만 원본을 재생합니다. 재생 중에도 변경할 수 있습니다.", "所選畫質上限內沒有對應檔位時，先選更低的最高檔，沒有就選最接近的更高一檔；完全沒有轉碼時播放原畫。可於播放時隨時切換。")
     },
     unsetLabel: String? = null,
 ) {

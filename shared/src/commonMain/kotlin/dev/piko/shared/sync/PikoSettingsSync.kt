@@ -1,6 +1,7 @@
 package dev.piko.shared.sync
 
 import dev.piko.data.auth.PikoUserPreferences
+import dev.piko.data.auth.SnailMode
 import dev.piko.shared.data.DriveAppearancePrefs
 import dev.piko.shared.data.EncryptedSyncKey
 import dev.piko.shared.data.PikoCacheStore
@@ -9,12 +10,17 @@ import dev.piko.shared.data.PikoDriveRepository
 import dev.piko.shared.log.PikoLog
 import dev.piko.shared.log.logFailure
 import dev.piko.shared.media.player.SubtitleStylePrefs
+import dev.piko.shared.media.subtitle.OnlineSubtitlePrefs
+import dev.piko.shared.translate.TranslationProfileStore
 import dev.piko.shared.media.player.decodePlayerLayoutPrefs
 import dev.piko.shared.media.player.encodePlayerLayoutPrefs
 import io.github.nihildigit.pikpak.FileStat
 import io.github.nihildigit.pikpak.TaskPhase
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.NonCancellable
@@ -28,6 +34,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -52,10 +59,18 @@ class SyncedSetting(
     val isAccountScoped: Boolean = false,
     val readForAccount: (PikoUserPreferences, String) -> Flow<String> = { prefs, _ -> read(prefs) },
     val writeForAccount: suspend (PikoUserPreferences, String, String) -> Unit = { prefs, _, value -> write(prefs, value) },
+    /**
+     * 值是机密（翻译接口的 Key）：进网盘前用账号密码派生的密钥加密，拉下来先解密再参与比较与合并。
+     * 没有加密器或读不出账号密码时，这一项整轮不参与读写，远端密文原样保留。
+     */
+    val secret: Boolean = false,
 )
 
 private fun bool(key: String, read: (PikoUserPreferences) -> Flow<Boolean>, write: suspend PikoUserPreferences.(Boolean) -> Unit) =
     SyncedSetting(key, { read(it).map(Boolean::toString) }, { prefs, value -> value.toBooleanStrictOrNull()?.let { prefs.write(it) } })
+
+private fun int(key: String, read: (PikoUserPreferences) -> Flow<Int>, write: suspend PikoUserPreferences.(Int) -> Unit) =
+    SyncedSetting(key, { prefs -> read(prefs).map(Int::toString) }, { prefs, value -> value.toIntOrNull()?.let { prefs.write(it) } })
 
 val SyncedSettings: List<SyncedSetting> = listOf(
     // 关掉自动检查是不想被打扰，换一台设备也一样
@@ -67,6 +82,9 @@ val SyncedSettings: List<SyncedSetting> = listOf(
     bool("syncPlayHistory", { it.syncPlayHistoryFlow }) { setSyncPlayHistoryEnabled(it) },
     // 批量重命名默认使用正则文本还是规则积木属于用户的操作习惯，随账号跨设备同步
     bool("renameRegexTextMode", { it.renameRegexTextModeFlow }) { setRenameRegexTextMode(it) },
+    bool("autoDetectClipboardLinks", { it.autoDetectClipboardLinksFlow }) { setAutoDetectClipboardLinks(it) },
+    SyncedSetting("batchRename", { it.batchRenameFlow }, { prefs, value -> prefs.saveBatchRename(value) }),
+    SyncedSetting("vaultArchiveOptions", { it.vaultArchiveOptionsFlow }, { prefs, value -> prefs.saveVaultArchiveOptions(value) }),
     // 空串是「跟随系统」。设置接口没有写回跟随系统的入口，远端的空值不往本机写
     SyncedSetting("themeMode", { prefs -> prefs.themeModeFlow.map { it.orEmpty() } }, { prefs, value -> if (value.isNotEmpty()) prefs.setThemeMode(value) }),
     // 水墨屏模式（EINK）为设备本地硬件显示特性，不随账号跨设备同步；旧客户端推送的 EINK 一律忽略
@@ -81,6 +99,22 @@ val SyncedSettings: List<SyncedSetting> = listOf(
     ),
     bool("pureBlack", { it.pureBlackFlow }) { setPureBlack(it) },
     SyncedSetting("driveViewMode", { it.driveViewModeFlow }, { prefs, value -> prefs.setDriveViewMode(value) }),
+    bool("sidebarCollapsed", { it.sidebarCollapsedFlow }) { setSidebarCollapsed(it) },
+    bool("showExtensions", { it.showExtensionsFlow }) { setShowExtensions(it) },
+    bool("reduceMotion", { it.reduceMotionFlow }) { setReduceMotion(it) },
+    bool("folderMapOpen", { it.folderMapOpenFlow }) { setFolderMapOpen(it) },
+    bool("folderMapPinned", { it.folderMapPinnedFlow }) { setFolderMapPinned(it) },
+    // 剪贴板面板拆成两项：开关与宽度各自比较，免得改宽度被当成整项变更
+    SyncedSetting(
+        "clipPanelOpen",
+        { prefs -> prefs.clipPanelFlow.map { it.open.toString() } },
+        { prefs, value -> value.toBooleanStrictOrNull()?.let { prefs.setClipPanelOpen(it) } },
+    ),
+    SyncedSetting(
+        "clipPanelWidth",
+        { prefs -> prefs.clipPanelFlow.map { it.widthDp?.toString().orEmpty() } },
+        { prefs, value -> value.toFloatOrNull()?.let { prefs.setClipPanelWidth(it) } },
+    ),
     // 最近移动到的目录：换一台设备也用得上
     SyncedSetting(
         key = "recentMoveTargets",
@@ -112,6 +146,34 @@ val SyncedSettings: List<SyncedSetting> = listOf(
         readForAccount = { prefs, account -> prefs.folderSortOrdersFlowFor(account) },
         writeForAccount = { prefs, account, value -> prefs.saveFolderSortOrdersFor(account, value) },
     ),
+    // 换一个域名相当于换条线路，同一账号在别的设备上也该用同一个
+    SyncedSetting("pikpakDomain", { it.pikpakDomainFlow }, { prefs, value -> if (value.isNotEmpty()) prefs.setPikpakDomain(value) }),
+    // 蜗牛模式：开关与两个限速合成一项，值形如 "true|1024|512"
+    SyncedSetting(
+        "snailMode",
+        { prefs -> prefs.snailModeFlow.map { m -> "${m.enabled}|${m.downloadKiBps}|${m.uploadKiBps}" } },
+        { prefs, value ->
+            val parts = value.split("|")
+            val enabled = parts.getOrNull(0)?.toBooleanStrictOrNull()
+            if (enabled != null) {
+                prefs.setSnailMode(
+                    SnailMode(
+                        enabled = enabled,
+                        downloadKiBps = parts.getOrNull(1)?.toIntOrNull() ?: SnailMode.DEFAULT_DOWNLOAD_KIBPS,
+                        uploadKiBps = parts.getOrNull(2)?.toIntOrNull() ?: SnailMode.DEFAULT_UPLOAD_KIBPS,
+                    ),
+                )
+            }
+        },
+    ),
+    bool("hardwareDecoding", { it.hardwareDecodingFlow }) { setHardwareDecoding(it) },
+    int("playbackMaxHeight", { it.playbackMaxHeightFlow }) { setPlaybackMaxHeight(it) },
+    // 空串表示不限画质（null），所以不用 int() 那个只在非空时写的助手
+    SyncedSetting(
+        "downloadMaxHeight",
+        { prefs -> prefs.downloadMaxHeightFlow.map { it?.toString().orEmpty() } },
+        { prefs, value -> prefs.setDownloadMaxHeight(value.toIntOrNull()) },
+    ),
     SyncedSetting(
         "playerSeekStepSeconds",
         { prefs -> prefs.playerSeekStepSecondsFlow.map(Int::toString) },
@@ -141,6 +203,40 @@ val SyncedSettings: List<SyncedSetting> = listOf(
     bool("galleryShowImages", { it.galleryShowImagesFlow }) { setGalleryShowImages(it) },
     bool("skipFeedExitConfirm", { it.skipFeedExitConfirmFlow }) { setSkipFeedExitConfirm(it) },
     bool("resumePlaybackEnabled", { it.resumePlaybackEnabledFlow }) { setResumePlaybackEnabled(it) },
+    // 本分支与 1.8.0 新增的设置项：跨设备跟着账号走
+    bool("autoEnrichOnLaunch", { it.autoEnrichOnLaunchFlow }) { setAutoEnrichOnLaunch(it) },
+    bool("posterAutoPreview", { it.posterAutoPreviewFlow }) { setPosterAutoPreviewEnabled(it) },
+    SyncedSetting(
+        "posterPreviewMaxHeight",
+        { prefs -> prefs.posterPreviewMaxHeightFlow.map(Int::toString) },
+        { prefs, value -> value.toIntOrNull()?.let { prefs.setPosterPreviewMaxHeight(it) } },
+    ),
+    SyncedSetting(
+        "onlineSubtitlePrefs",
+        { prefs -> prefs.onlineSubtitlePrefsFlow.map(OnlineSubtitlePrefs::encode) },
+        { prefs, value -> prefs.setOnlineSubtitlePrefs(OnlineSubtitlePrefs.decode(value)) },
+    ),
+    SyncedSetting(
+        "vaultSizeFilter",
+        { it.vaultSizeFilterFlow },
+        { prefs, value -> if (value.isNotBlank()) prefs.setVaultSizeFilter(value) },
+    ),
+    SyncedSetting(
+        "vaultSizeLimitGb",
+        { prefs -> prefs.vaultSizeLimitGbFlow.map(Int::toString) },
+        { prefs, value -> value.toIntOrNull()?.let { prefs.setVaultSizeLimitGb(it) } },
+    ),
+    // AI 翻译：档案列表含接口 Key，加密后才进网盘；激活哪个档案与提示词等是明文
+    SyncedSetting(
+        "translationProfiles",
+        { prefs -> flow { emit(TranslationProfileStore(prefs).encode(TranslationProfileStore(prefs).load())) } },
+        { prefs, value -> prefs.setTranslationProfiles(value) },
+        secret = true,
+    ),
+    SyncedSetting("translationActiveProfile", { it.translationActiveProfileFlow }, { prefs, value -> prefs.setTranslationActiveProfile(value) }),
+    SyncedSetting("translationReasoning", { it.translationReasoningFlow }, { prefs, value -> prefs.setTranslationReasoning(value) }),
+    SyncedSetting("translationPrompt", { it.translationPromptFlow }, { prefs, value -> prefs.setTranslationPrompt(value) }),
+    int("translationConcurrency", { it.translationConcurrencyFlow }) { setTranslationConcurrency(it) },
 )
 
 /**
@@ -149,7 +245,16 @@ val SyncedSettings: List<SyncedSetting> = listOf(
  * archivePasswords：1.1.0 把解压密码明文同步进网盘。之后本机存进机密存储，跨设备改由 ArchivePasswordSync
  * 以账号密码派生的密钥加密后单独存一份。
  */
-private val RetiredSettingKeys = setOf("archivePasswords", "spoilerBlur")
+private val RetiredSettingKeys = setOf(
+    "archivePasswords",
+    "spoilerBlur",
+    // 1.3.11 起翻译配置合成加密的 translationProfiles
+    "translationBaseUrl",
+    "translationModel",
+    "translationApiKey",
+    // metaTubeUrl / metaTubeToken 自 1.5 起改由 MetaTubeSync 单独加密同步；
+    // 更早版本留在设置文件里的旧键不主动删除，原样留在云端，避免误伤没同步过 metatube 文件的旧设备
+)
 
 /**
  * 把 [SyncedSettings] 同步到网盘根目录下的 `.piko` 文件夹（[DriveSettingsStore]），换一台设备登录同一个账号，设置跟着过来。
@@ -168,6 +273,10 @@ class PikoSettingsSync(
     private val enabled: Flow<Boolean>,
     private val settings: List<SyncedSetting> = SyncedSettings,
     private val now: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+    /** 机密项加密用；没有时机密项这一轮不读写，远端原样保留。 */
+    private val cipher: SyncCipher? = null,
+    /** 账号保存的密码：机密项用它派生密钥，与旧版设置同步的加密格式保持一致。 */
+    private val passwordOf: suspend (account: String) -> String? = { null },
 ) {
     constructor(
         clients: PikoClientProvider,
@@ -176,7 +285,9 @@ class PikoSettingsSync(
         cacheStore: PikoCacheStore?,
         scope: CoroutineScope,
         enabled: Flow<Boolean>,
-    ) : this(clients, DriveSettingsStore(clients, driveRepo, tag = TAG), preferences, cacheStore, scope, enabled)
+        cipher: SyncCipher? = null,
+        passwordOf: suspend (account: String) -> String? = { null },
+    ) : this(clients, DriveSettingsStore(clients, driveRepo, tag = TAG), preferences, cacheStore, scope, enabled, SyncedSettings, { Clock.System.now().toEpochMilliseconds() }, cipher, passwordOf)
 
     enum class Status { IDLE, SYNCING, SYNCED, FAILED }
 
@@ -189,6 +300,9 @@ class PikoSettingsSync(
 
     private val lock = Mutex()
     private var lastAppliedGlobalMem: Map<String, String>? = null
+
+    /** 派生出的密钥按 salt 缓存：派生一次要几百毫秒，同一份盐不必反复算。 */
+    private val keyCache = HashMap<String, CachedKey>()
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -243,8 +357,16 @@ class PikoSettingsSync(
         val stamp = now()
         requireCurrent(account)
         val settingByKey = settings.associateBy { it.key }
-        val local = LinkedHashMap<String, String>(settings.size)
-        for (setting in settings) {
+        val secretKeys = settings.filter { it.secret }.map { it.key }.toSet()
+        val encryptionPassword = if (secretKeys.isNotEmpty() && cipher != null) {
+            passwordOf(account)?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        // 机密项没有密码可用时整轮不参与：既不能解密远端，也不能把明文推上去
+        val activeSettings = if (secretKeys.isEmpty() || encryptionPassword != null) settings else settings.filter { !it.secret }
+        val local = LinkedHashMap<String, String>(activeSettings.size)
+        for (setting in activeSettings) {
             requireCurrent(account)
             local[setting.key] = setting.readForAccount(preferences, account).first()
         }
@@ -280,11 +402,28 @@ class PikoSettingsSync(
         } else {
             null
         }
-        val remoteValues = remoteDoc?.values.orEmpty()
-            .filterNot { (key, entry) -> key == "themeSeed" && entry.value.equals("EINK", ignoreCase = true) }
+        val remoteRaw = remoteDoc?.values.orEmpty()
+        // 机密项远端存的是密文，先解成明文再比较；解不开的（换过账号密码、未保存密码）原样保留，绝不覆写
+        val preservedRaw = LinkedHashMap<String, Entry>()
+        val remoteValues = LinkedHashMap<String, Entry>()
+        for ((key, entry) in remoteRaw) {
+            if (key == "themeSeed" && entry.value.equals("EINK", ignoreCase = true)) continue
+            if (key in secretKeys) {
+                val plain = encryptionPassword?.let { openSecret(it, entry.value) }
+                if (plain != null) {
+                    remoteValues[key] = entry.copy(value = plain)
+                } else {
+                    preservedRaw[key] = entry
+                }
+            } else {
+                remoteValues[key] = entry
+            }
+        }
 
+        // 远端解不开的机密项，本机这一轮也不参与：免得把本机的空值加密后覆盖掉远端的原密文
+        val unreadableSecretKeys = preservedRaw.keys
         // 远端带着已停用的项时，合并结果与远端不同，下面随即写一份不含它的新文件，旧文件随之删掉
-        val merged = (mine.keys + remoteValues.keys - RetiredSettingKeys).associateWith { key ->
+        val merged = (mine.keys + remoteValues.keys - RetiredSettingKeys - unreadableSecretKeys).associateWith { key ->
             val a = mine[key]
             val b = remoteValues[key]
             when {
@@ -300,7 +439,7 @@ class PikoSettingsSync(
         val nextApplied = LinkedHashMap(lastApplied)
         var appliedDirty = false
         try {
-            for (setting in settings) {
+            for (setting in activeSettings) {
                 requireCurrent(account)
                 val entry = merged[setting.key] ?: continue
                 if (entry.value != local[setting.key]) {
@@ -329,11 +468,30 @@ class PikoSettingsSync(
             }
         }
         requireCurrent(account)
-        saveState(account, merged.filterKeys { key -> settingByKey.containsKey(key) })
+        val activeKeys = activeSettings.map { it.key }.toSet()
+        saveState(account, merged.filterKeys { key -> key in activeKeys })
         val pushed = merged != remoteValues
         if (pushed) {
             requireCurrent(account)
-            remote.write(account, json.encodeToString(Document.serializer(), Document(VERSION, merged)), stamp)
+            // 机密项落盘前加密：这一轮共用一个 salt，少派生几次密钥
+            val salt = if (secretKeys.any { it in merged }) cipher?.newSalt() else null
+            val stored = LinkedHashMap<String, Entry>()
+            for ((key, entry) in merged) {
+                if (key in secretKeys) {
+                    val sealed = if (salt != null && encryptionPassword != null) sealSecret(encryptionPassword, entry.value, salt) else null
+                    if (sealed != null) {
+                        stored[key] = entry.copy(value = sealed)
+                    } else {
+                        // 加密不了就保持远端原样，别把明文写上去
+                        remoteRaw[key]?.let { stored[key] = it }
+                    }
+                } else {
+                    stored[key] = entry
+                }
+            }
+            // 本轮解不开或没参与的机密项原样带回，不能因为一次同步就删掉
+            for ((key, entry) in preservedRaw) if (key !in stored) stored[key] = entry
+            remote.write(account, json.encodeToString(Document.serializer(), Document(VERSION, stored)), stamp)
         }
         // 只记项名，不记值：值里有快速访问的文件夹 ID 与主题这类无关排查的内容
         PikoLog.i(
@@ -344,6 +502,39 @@ class PikoSettingsSync(
                 "pushed=${if (pushed) "${merged.size} keys" else "no"}, elapsed=${now() - stamp} ms",
         )
     }
+
+    // ---------------------------------------------------------------- 机密项加解密（与旧版格式一致）
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private suspend fun sealSecret(password: String, plain: String, salt: ByteArray): String? {
+        val c = cipher ?: return null
+        val k = keyFor(password, salt) ?: return null
+        val sealed = runCatching { c.seal(k, plain.encodeToByteArray()) }.getOrNull() ?: return null
+        return Base64.encode(salt) + ":" + Base64.encode(sealed)
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private suspend fun openSecret(password: String, stored: String): String? {
+        val c = cipher ?: return null
+        val parts = stored.split(":", limit = 2)
+        if (parts.size != 2) return null
+        val salt = runCatching { Base64.decode(parts[0]) }.getOrNull() ?: return null
+        val sealed = runCatching { Base64.decode(parts[1]) }.getOrNull() ?: return null
+        val k = keyFor(password, salt) ?: return null
+        return c.open(k, sealed)?.decodeToString()
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private suspend fun keyFor(password: String, salt: ByteArray): ByteArray? {
+        val id = Base64.encode(salt)
+        keyCache[id]?.let { if (it.password == password) return it.key }
+        val c = cipher ?: return null
+        val k = withContext(Dispatchers.Default) { c.deriveKey(password, salt, SECRET_ITERATIONS) }
+        keyCache[id] = CachedKey(password, k)
+        return k
+    }
+
+    private class CachedKey(val password: String, val key: ByteArray)
 
     private suspend fun loadState(account: String): Map<String, Entry> {
         val text = cacheStore?.read(stateKey(account)) ?: return emptyMap()
@@ -391,6 +582,9 @@ class PikoSettingsSync(
             parentId.isEmpty() && file.isFolder && file.name == FOLDER_NAME
         private const val VERSION = 1
         private const val PUSH_DELAY_MS = 3_000L
+
+        /** 密钥派生轮数，与压缩包密码同步用同一档：慢到值得缓存，快到能接受。 */
+        private const val SECRET_ITERATIONS = 600_000
         private const val TAG = "SettingsSync"
         private const val LAST_APPLIED_GLOBAL_KEY = "settings-sync-last-applied-global.json"
         private val UNSAFE_KEY_CHARS = Regex("""[^A-Za-z0-9._@-]""")

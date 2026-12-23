@@ -45,8 +45,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.StarBorder
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import dev.piko.ui.components.PikoSnackbarHost
+import dev.piko.ui.components.showBrief
+import dev.piko.ui.components.showError
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -106,12 +108,14 @@ fun MediampVideoPlayerScreen(
 
     val services = LocalPikoServices.current
     val preferences = services.preferences
+    val platform = LocalPikoPlatform.current
     val backend = remember(initialFileId) {
         // 启动时已预热内存偏好快照，无锁直取，不在组合首帧阻塞主线程
         val snapshot = preferences.currentSnapshot
         MpvPlaybackBackend(
             context.applicationContext,
             hardwareDecoding = snapshot.hardwareDecoding,
+            gpuCompatMode = platform.videoRenderCompatMode?.enabled?.value == true,
             initialSubtitleStyle = snapshot.subtitleStyle,
         )
     }
@@ -138,13 +142,25 @@ fun MediampVideoPlayerScreen(
             onPersistAiSubtitleOnDemand = { preferences.setAiSubtitleOnDemand(it) },
             initialAiSubtitleSavedSeconds = preferences.currentSnapshot.aiSubtitleSavedSeconds,
             onAddAiSubtitleSavedSeconds = { preferences.addAiSubtitleSavedSeconds(it) },
+            calibrationStore = services.subtitleCalibrations,
+            driveSubtitleSaver = services.driveSubtitleSaver,
+            resolveVideoParentId = { vid ->
+                driveRepo.knownParentOf(vid)
+                    ?: driveRepo.knownFile(vid)?.parentId
+                    ?: driveRepo.locateFolder(vid).getOrNull()?.lastOrNull()?.id
+                    ?: driveRepo.getFileDetail(vid).getOrNull()?.parentId
+            },
+            isTargetFolderLocked = { account, folderId ->
+                folderId in services.receivingActivity.exclusiveRoots(account)
+            },
+            openLocalRandomAccess = { path ->
+                openAndroidLocalRandomAccess(context, path)
+            },
         ).also { created ->
             // 连播中开出来的这一段：片尾交回连播去换段，别自己跳同作品的下一集
             if (services.randomKeyframes.isPlaying(initialFileId)) created.holdOnEnd = true
         }
     }
-    // 在线搜字幕：下载到当前视频所在的网盘目录，之后从「网盘字幕」挂上。本地播放没有网盘目录
-    val currentVideoFolderId = siblingVideos.find { it.id == state.fileId }?.parentId
     // 作品收藏（与海报墙收藏夹同一份数据）：按文件名认番号，认不出就不给入口
     val currentWorkCode = remember(state.fileId, state.title) { matchAvFile(state.title)?.code }
     var favorite by remember { mutableStateOf(false) }
@@ -181,6 +197,7 @@ fun MediampVideoPlayerScreen(
     val brightness = rememberWindowBrightness()
     val mediaVolume = rememberMediaVolume()
     val snackbarHostState = remember { SnackbarHostState() }
+    var playerBusyMessage by remember { mutableStateOf<String?>(null) }
     val isSpoilerBlurEnabled by app.sessionManager.spoilerBlurFlow.collectAsStateWithLifecycle(
         initialValue = app.sessionManager.currentSnapshot.spoilerBlurEnabled,
     )
@@ -214,6 +231,13 @@ fun MediampVideoPlayerScreen(
 
     ObserveMessages(state.messages, snackbarHostState)
 
+    val calibrationHost = rememberSubtitleCalibrationHostController(
+        state = state,
+        scope = scope,
+        snackbarHostState = snackbarHostState,
+        platform = LocalPikoPlatform.current,
+    )
+
     // 弹出选择框时正在放的视频。回调只带 URI，选文件与复制期间可能已连播到下一集；
     // 选择框开着时 Activity 可能被重建，所以存进 rememberSaveable
     var subtitlePickedFor by rememberSaveable { mutableStateOf("") }
@@ -223,8 +247,8 @@ fun MediampVideoPlayerScreen(
         scope.launch {
             when (val copied = withContext(Dispatchers.IO) { copySubtitleToCache(context, uri) }) {
                 is LocalSubtitle.Copied -> state.addLocalSubtitle(videoFileId, copied.file.absolutePath, copied.file.name)
-                LocalSubtitle.Unsupported -> snackbarHostState.showSnackbar(tr("不支持此字幕格式", "Unsupported subtitle format", "未対応の字幕形式です", "지원하지 않는 자막 형식입니다", "不支援此字幕格式"), withDismissAction = true)
-                LocalSubtitle.Unreadable -> snackbarHostState.showSnackbar(tr("无法读取字幕文件", "Unable to read subtitle file", "字幕ファイルを読み込めません", "자막 파일을 읽을 수 없습니다", "無法讀取字幕檔案"), withDismissAction = true)
+                LocalSubtitle.Unsupported -> snackbarHostState.showError(tr("不支持此字幕格式", "Unsupported subtitle format", "未対応の字幕形式です", "지원하지 않는 자막 형식입니다", "不支援此字幕格式"))
+                LocalSubtitle.Unreadable -> snackbarHostState.showError(tr("无法读取字幕文件", "Unable to read subtitle file", "字幕ファイルを読み込めません", "자막 파일을 읽을 수 없습니다", "無法讀取字幕檔案"))
             }
         }
     }
@@ -495,18 +519,20 @@ fun MediampVideoPlayerScreen(
         }
     }
 
+    val leave = remember(orientationController, onBackClick, calibrationHost) {
+        {
+            calibrationHost.guardUnsavedOnlineBefore {
+                orientationController.resetOrientation()
+                onBackClick()
+            }
+        }
+    }
+
     BackHandler {
         when {
             isFullscreen -> exitFullscreen()
             listenMode && !state.isAudioFile -> listenMode = false
-            else -> onBackClick()
-        }
-    }
-
-    val leave = remember(orientationController, onBackClick) {
-        {
-            orientationController.resetOrientation()
-            onBackClick()
+            else -> leave()
         }
     }
     val positionMillisProvider = remember(state) { { state.positionMillis } }
@@ -533,6 +559,9 @@ fun MediampVideoPlayerScreen(
     }
     val pickDriveSubtitle: (FileStat) -> Unit = remember(state) {
         { file -> state.addDriveSubtitle(file.id, file.name) }
+    }
+    val mountOnlineSubtitle: (String, String, ByteArray, String?) -> Unit = remember(state) {
+        { forFileId, name, utf8Bytes, language -> state.addOnlineSubtitle(forFileId, name, utf8Bytes, language) }
     }
     val handleSubtitleStylePreview: (SubtitleStylePrefs) -> Unit = remember(backend) {
         { backend.setSubtitleStyle(it) }
@@ -624,7 +653,7 @@ fun MediampVideoPlayerScreen(
                     onSwitchToVideo = if (!state.isAudioFile) ({ listenMode = false }) else null,
                     modifier = Modifier.fillMaxSize(),
                 )
-                SnackbarHost(
+                PikoSnackbarHost(
                     hostState = snackbarHostState,
                     modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp),
                 )
@@ -675,16 +704,9 @@ fun MediampVideoPlayerScreen(
                     currentQuality = state.currentQuality,
                     autoResolvedQuality = state.autoResolvedQuality,
                     scrubFrameCache = scrubFrameCache,
-                    originalSubtitleHints = state.originalSubtitleHints,
-                    aiSubtitleState = aiSubtitleState,
-                    onToggleAiSubtitles = state::setAiSubtitlesEnabled,
-                    onSelectAiSubtitleLanguage = state::selectAiSubtitleLanguage,
-                    onToggleAiSubtitleOnDemand = state::setAiSubtitleOnDemand,
                     errorMessage = state.errorMessage,
                     resumedFromMillis = state.resumedFromMillis,
                     onPlayPause = state::togglePlayPause,
-                    onPausePlayback = state::pause,
-                    onResumePlayback = state::play,
                     onSeek = state::seekTo,
                     onSpeedChange = state::setSpeed,
                     onAspectRatioChange = state::setAspectRatio,
@@ -710,7 +732,7 @@ fun MediampVideoPlayerScreen(
                         if (randomActive) {
                             scope.launch { services.randomKeyframes.goBack() }
                         } else {
-                            state.playPrevious()
+                            calibrationHost.guardUnsavedOnlineBefore { state.playPrevious() }
                         }
                     },
                     onNext = {
@@ -721,12 +743,12 @@ fun MediampVideoPlayerScreen(
                                 }
                             }
                         } else {
-                            state.playNext()
+                            calibrationHost.guardUnsavedOnlineBefore { state.playNext() }
                         }
                     },
                     // 连播时整屏竖划都用来换段（左右两侧仍是亮度音量）
                     feedSwipe = randomActive,
-                    onSelectEntry = state::playEntry,
+                    onSelectEntry = { entry -> calibrationHost.guardUnsavedOnlineBefore { state.playEntry(entry) } },
                     hideEpisodeThumbnails = isSpoilerBlurEnabled,
                     seekStepSeconds = seekStepSeconds,
                     onSeekStepChange = handleSeekStepChange,
@@ -741,88 +763,141 @@ fun MediampVideoPlayerScreen(
                     onSelectSubtitleTrack = state::selectSubtitleTrack,
                     brightness = brightness,
                     volume = mediaVolume,
-                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    snackbarHost = { PikoSnackbarHost(snackbarHostState, busyMessage = playerBusyMessage) },
                     fileActions = playerFileActions,
                     rotationDegrees = state.rotationDegrees.takeIf { state.supportsRotation },
                     onRotationChange = handleRotationChange,
                     onPickLocalSubtitle = pickLocalSubtitle.takeIf { state.canAddSubtitle },
                     onPickDriveSubtitle = pickDriveSubtitle.takeIf { state.canAddSubtitle },
-                    subtitleStyle = subtitleStyle,
-                    onSubtitleStylePreview = handleSubtitleStylePreview,
-                    onSubtitleStyleChange = handleSubtitleStyleChange,
                     onSwitchToListen = {
                         if (isFullscreen) exitFullscreen()
                         listenMode = true
                     },
-                    // 字幕搜索就地开在播放器面板里（与 AI 翻译同款），不再弹外层面板
-                    subtitleSearchTarget = currentVideoFolderId?.let { folderId ->
-                        SubtitleSearchTarget(
-                            code = currentWorkCode ?: state.title.substringBeforeLast('.'),
-                            folderId = folderId,
-                            folderName = "视频所在目录",
-                        )
-                    }.takeIf { state.canAddSubtitle },
-                    onSearchedSubtitle = if (state.canAddSubtitle) {
-                        { fileId: String, name: String -> state.addDriveSubtitle(fileId, name) }
-                    } else {
-                        null
-                    },
+                    subtitleOnlineUi = PlayerSubtitleOnlineUi(
+                        subtitleDelayMillis = state.subtitleDelayMillis,
+                        onSubtitleDelayChange = if (state.supportsSubtitleDelay) state::setSubtitleDelay else null,
+                        videoGcid = state.currentGcid,
+                        onMountOnlineSubtitle = mountOnlineSubtitle.takeIf { state.canAddSubtitle && app.services.onlineSubtitles != null },
+                        subtitleStyle = subtitleStyle,
+                        supportsVideoSubtitleStyle = backend.supportsSubtitleStyle,
+                        onSubtitleStylePreview = handleSubtitleStylePreview,
+                        onSubtitleStyleChange = handleSubtitleStyleChange,
+                    ),
                     // AI 翻译字幕：要番号（译文名）与翻译配置都齐了才给入口
-                    subtitleTranslateCode = currentWorkCode
-                        .takeIf { services.translation != null && state.canAddSubtitle },
-                    onTranslatedSubtitle = { fileId, name -> state.addDriveSubtitle(fileId, name) },
-                    // 「音轨与字幕」里的网盘字幕行带删除：先卸轨道再删文件，见 state.deleteDriveSubtitle
-                    driveSubtitleFiles = state.driveSubtitleFiles,
-                    onDeleteDriveSubtitle = state::deleteDriveSubtitle,
+                    aiSubtitleUi = PlayerAiAndTranslateUi(
+                        originalSubtitleHints = state.originalSubtitleHints,
+                        aiSubtitleState = aiSubtitleState,
+                        onToggleAiSubtitles = state::setAiSubtitlesEnabled,
+                        onSelectAiSubtitleLanguage = state::selectAiSubtitleLanguage,
+                        onToggleAiSubtitleOnDemand = state::setAiSubtitleOnDemand,
+                        onPausePlayback = state::pause,
+                        onResumePlayback = state::play,
+                        subtitleTranslateCode = currentWorkCode
+                            .takeIf { services.translation != null && state.canAddSubtitle },
+                        onTranslatedSubtitle = { fileId, name -> state.addDriveSubtitle(fileId, name) },
+                        // 「音轨与字幕」里的网盘字幕行带删除：先卸轨道再删文件，见 state.deleteDriveSubtitle
+                        driveSubtitleFiles = state.driveSubtitleFiles,
+                        onDeleteDriveSubtitle = state::deleteDriveSubtitle,
+                    ),
                     // 关键帧标记：左侧悬浮按钮，长按打点。截图在后台抓，抓不到只记时间点
-                    keyframeMediaKey = keyframeMediaKey,
-                    keyframeMarks = keyframeMarks,
-                    keyframeImageRevision = keyframeImageRevision,
-                    onAddKeyframe = keyframeMediaKey?.let { mediaKey ->
-                        {
-                            scope.launch {
-                                val position = state.positionMillis
-                                val mark = services.keyframeMarks.add(mediaKey, position)
-                                if (mark == null) {
-                                    snackbarHostState.showSnackbar(
-                                        tr(
-                                            "标记已达 100 个，先删掉几个",
-                                            "100 marks reached, delete some first",
-                                            "マークが 100 個に達しました。先に削除してください",
-                                            "마크가 100개에 도달했습니다. 먼저 삭제하세요",
-                                            "標記已達 100 個，先刪掉幾個",
-                                        ),
-                                        withDismissAction = true,
-                                    )
-                                } else {
-                                    if (!mark.hasImage) {
-                                        val captured = keyframeImageStore.capture(mediaKey, mark.id, position)
-                                        if (captured != null) {
-                                            services.keyframeMarks.setHasImage(mediaKey, mark.id, true)
+                    keyframeUi = PlayerKeyframeUi(
+                        keyframeMediaKey = keyframeMediaKey,
+                        keyframeMarks = keyframeMarks,
+                        keyframeImageRevision = keyframeImageRevision,
+                        onAddKeyframe = keyframeMediaKey?.let { mediaKey ->
+                            {
+                                scope.launch {
+                                    val position = state.positionMillis
+                                    val mark = services.keyframeMarks.add(mediaKey, position)
+                                    if (mark == null) {
+                                        snackbarHostState.showSnackbar(
+                                            tr(
+                                                "标记已达 100 个，先删掉几个",
+                                                "100 marks reached, delete some first",
+                                                "マークが 100 個に達しました。先に削除してください",
+                                                "마크가 100개에 도달했습니다. 먼저 삭제하세요",
+                                                "標記已達 100 個，先刪掉幾個",
+                                            ),
+                                            withDismissAction = true,
+                                        )
+                                    } else {
+                                        if (!mark.hasImage) {
+                                            val captured = keyframeImageStore.capture(mediaKey, mark.id, position)
+                                            if (captured != null) {
+                                                services.keyframeMarks.setHasImage(mediaKey, mark.id, true)
+                                            }
                                         }
+                                        val label = formatDurationMillis(mark.positionMillis, padHours = true)
+                                        snackbarHostState.showSnackbar(
+                                            tr("已标记 $label", "Marked $label", "$label をマークしました", "$label 마크됨", "已標記 $label"),
+                                            withDismissAction = true,
+                                        )
                                     }
-                                    val label = formatDurationMillis(mark.positionMillis, padHours = true)
-                                    snackbarHostState.showSnackbar(
-                                        tr("已标记 $label", "Marked $label", "$label をマークしました", "$label 마크됨", "已標記 $label"),
-                                        withDismissAction = true,
-                                    )
                                 }
                             }
-                        }
-                    },
-                    onRemoveKeyframe = keyframeMediaKey?.let { mediaKey ->
-                        { markId ->
-                            scope.launch {
-                                services.keyframeMarks.remove(mediaKey, markId)
-                                keyframeImageStore.delete(mediaKey, markId)
+                        },
+                        onRemoveKeyframe = keyframeMediaKey?.let { mediaKey ->
+                            { markId ->
+                                scope.launch {
+                                    services.keyframeMarks.remove(mediaKey, markId)
+                                    keyframeImageStore.delete(mediaKey, markId)
+                                }
                             }
-                        }
-                    },
+                        },
+                    ),
+                    calibrationUi = PlayerCalibrationUi(
+                        calibrationSession = state.calibrationSession,
+                        saveActionKind = state.activeSubtitleSaveActionKind,
+                        isSavingSubtitle = state.isSavingSubtitleToDrive,
+                        onSaveOrExportSubtitle = calibrationHost::triggerSaveOrExport,
+                        onResetCalibration = state::resetSubtitleCalibration,
+                        calibrationCues = state.calibrationCues,
+                        isLoadingCalibrationCues = state.isLoadingCalibrationCues,
+                        availableReferenceSubtitles = state.availableReferenceSubtitles,
+                        subToSubState = state.subToSubAlignmentState,
+                        vadAlignmentState = state.vadAlignmentState,
+                        onLoadCalibrationCues = state::loadCalibrationCues,
+                        onAlignSubtitleToCue = state::alignSubtitleToCue,
+                        onAddSubtitleCalibrationAnchor = { state.addSubtitleCalibrationAnchor() },
+                        onRemoveSubtitleCalibrationAnchor = state::removeSubtitleCalibrationAnchor,
+                        onApplySubtitleRatePreset = state::applySubtitleRatePreset,
+                        onRunSubToSubAlignment = state::alignSubtitleWithReference,
+                        onRunVadAlignment = state::alignSubtitleWithVad,
+                        onCancelVadAlignment = state::cancelVadSubtitleAlignment,
+                        onApplyAlignmentCandidate = state::applySubtitleAlignmentCandidate,
+                    ),
                 )
             }
+            SubtitleCalibrationDialogsHost(controller = calibrationHost, state = state)
         }
     }
 }
+
+private fun openAndroidLocalRandomAccess(
+    context: Context,
+    path: String,
+): dev.piko.shared.media.RandomAccessMediaSource? = runCatching {
+    if (!path.startsWith("content:")) {
+        return@runCatching dev.piko.shared.media.LocalFileRandomAccessSource(path)
+    }
+    val pfd = context.contentResolver.openFileDescriptor(Uri.parse(path), "r") ?: return@runCatching null
+    val channel = java.io.FileInputStream(pfd.fileDescriptor).channel
+    val totalSize = pfd.statSize.takeIf { it > 0L } ?: runCatching { channel.size() }.getOrDefault(0L)
+    object : dev.piko.shared.media.RandomAccessMediaSource {
+        override val size: Long = totalSize
+        override suspend fun readAt(position: Long, buffer: ByteArray, offset: Int, length: Int): Int =
+            withContext(Dispatchers.IO) {
+                if (position >= size) return@withContext -1
+                val bb = java.nio.ByteBuffer.wrap(buffer, offset, length)
+                channel.read(bb, position)
+            }
+
+        override fun close() {
+            runCatching { channel.close() }
+            runCatching { pfd.close() }
+        }
+    }
+}.getOrNull()
 
 private sealed interface LocalSubtitle {
     class Copied(val file: File) : LocalSubtitle

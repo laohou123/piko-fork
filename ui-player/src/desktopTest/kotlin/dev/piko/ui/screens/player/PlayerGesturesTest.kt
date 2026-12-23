@@ -40,6 +40,7 @@ import dev.piko.ui.components.PointerSource
 import dev.piko.ui.components.trackInputModality
 import dev.piko.ui.components.trackPointerSource
 import dev.piko.ui.platform.DiskSpace
+import dev.piko.ui.platform.CoverPicker
 import dev.piko.ui.platform.DownloadLocationPicker
 import dev.piko.ui.platform.ExternalVideoPlayer
 import dev.piko.ui.platform.LinkAssociation
@@ -105,6 +106,9 @@ class PlayerGesturesTest {
         override val uploadPicker: UploadPicker = object : UploadPicker {
             @Composable override fun rememberFilesLauncher(onPicked: (List<String>) -> Unit): () -> Unit = {}
             @Composable override fun rememberFolderLauncher(onPicked: (String) -> Unit): () -> Unit = {}
+        }
+        override val coverPicker: CoverPicker = object : CoverPicker {
+            @Composable override fun rememberLauncher(onPicked: (String) -> Unit): () -> Unit = {}
         }
         override val externalPlayer: ExternalVideoPlayer? = null
         override val videoPreview: VideoPreviewSupport? = null

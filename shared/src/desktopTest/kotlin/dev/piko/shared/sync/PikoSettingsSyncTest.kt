@@ -23,6 +23,11 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PikoSettingsSyncTest {
+    private class FastTestCipher(private val delegate: SyncCipher = JvmSyncCipher()) : SyncCipher by delegate {
+        override fun deriveKey(secret: String, salt: ByteArray, iterations: Int): ByteArray =
+            delegate.deriveKey(secret, salt, iterations.coerceAtMost(8))
+    }
+
     private class MemoryRemote : RemoteSettingsStore {
         var text: String? = null
         override suspend fun read(account: String) = text
@@ -258,6 +263,70 @@ class PikoSettingsSyncTest {
                 prefs.setThemeSeed("MATCHA")
                 assertTrue(sync2.syncNow())
                 assertTrue("MATCHA" in docs["a@piko.dev"]!!)
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `secret settings are sealed in the cloud and only readable with the same account password`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            withTimeout(20_000) {
+                val clients = accountProvider()
+                val remote = MemoryRemote()
+                val cipher = FastTestCipher()
+                var time = 1_000L
+                val clock = { time++ }
+
+                fun device(password: String?, apiKey: MutableStateFlow<String>): PikoSettingsSync {
+                    val theme = MutableStateFlow("LIGHT")
+                    return PikoSettingsSync(
+                        clients = clients,
+                        remote = remote,
+                        preferences = MemoryPreferences(),
+                        cacheStore = MemoryCacheStore(),
+                        scope = scope,
+                        enabled = MutableStateFlow(true),
+                        settings = listOf(
+                            SyncedSetting("theme", { theme }, { _, value -> theme.value = value }),
+                            SyncedSetting("apiKey", { apiKey }, { _, value -> apiKey.value = value }, secret = true),
+                        ),
+                        now = clock,
+                        cipher = cipher,
+                        passwordOf = { password },
+                    )
+                }
+
+                // A: 配好 API Key 推上云 → 网盘里只有密文，看不到明文
+                val keyA = MutableStateFlow("sk-secret-123")
+                assertTrue(device("account-pw", keyA).syncNow())
+                val cloud = remote.text!!
+                assertTrue("apiKey" in cloud, cloud)
+                assertTrue("sk-secret-123" !in cloud, cloud)
+
+                // B: 同账号密码的另一台设备（重装/换机）能解出明文并写回本机
+                val keyB = MutableStateFlow("")
+                assertTrue(device("account-pw", keyB).syncNow())
+                assertEquals("sk-secret-123", keyB.value)
+
+                // C: 密码不对的设备解不开，也不会拿本机空值重新加密去覆盖网盘上的原密文
+                val keyWrong = MutableStateFlow("")
+                assertTrue(device("wrong-pw", keyWrong).syncNow())
+                assertEquals("", keyWrong.value)
+                assertEquals(cloud, remote.text, "wrong password must not clobber the sealed value")
+
+                // 原密文仍完好：B 再次同步还能读到原值
+                keyB.value = ""
+                assertTrue(device("account-pw", keyB).syncNow())
+                assertEquals("sk-secret-123", keyB.value)
+
+                // D: 读不到账号密码的设备这一轮跳过机密项，既不推明文也不破坏远端密文
+                val keyNoPw = MutableStateFlow("")
+                assertTrue(device(null, keyNoPw).syncNow())
+                assertEquals("", keyNoPw.value)
+                assertEquals(cloud, remote.text, "no password must not clobber the sealed value")
             }
         } finally {
             scope.cancel()

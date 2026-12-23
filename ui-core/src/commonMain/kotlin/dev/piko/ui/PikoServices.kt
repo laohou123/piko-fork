@@ -42,8 +42,6 @@ import dev.piko.shared.library.MetadataBackup
 import dev.piko.shared.translate.TranslationGateway
 import dev.piko.shared.library.MetaTubeScraper
 import dev.piko.shared.library.SubtitleFileSaver
-import dev.piko.shared.library.SubtitleSource
-import dev.piko.shared.library.SubtitleSourceOption
 import dev.piko.shared.media.MediaService
 import dev.piko.shared.media.PikoMediaRepository
 import dev.piko.shared.state.ArchiveBrowser
@@ -56,13 +54,13 @@ import dev.piko.shared.state.InstantSaveRecords
 import dev.piko.shared.state.InstantSession
 import dev.piko.shared.state.InstantSheetState
 import dev.piko.shared.state.PosterWallState
-import dev.piko.shared.state.SubtitleSearchState
 import dev.piko.shared.state.launchOnAccountLeave
 import dev.piko.shared.upload.PikoUploadCoordinator
 import dev.piko.shared.upload.PikoUploadSources
 import dev.piko.shared.net.PikPakDomainSelector
 import dev.piko.shared.log.PikoLog
 import dev.piko.shared.log.logFailure
+import dev.piko.shared.media.subtitle.OnlineSubtitleService
 import dev.piko.shared.scrape.MetaTubeService
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
@@ -108,17 +106,14 @@ class PikoServices(
      */
     libraryDriverFactory: LibraryDriverFactory? = null,
     /**
-     * 海报墙刮削源与字幕源共用的 HTTP 客户端工厂（引擎在各端入口建，原因同 MetaTube）。
-     * 为 null 时海报墙只有扫描与列表，不能刮元数据、不能搜字幕。
+     * 海报墙刮削源共用的 HTTP 客户端工厂（引擎在各端入口建，原因同 MetaTube）。
+     * 为 null 时海报墙只有扫描与列表，不能刮元数据。
      */
     scrapeHttpClientFactory: (() -> HttpClient)? = null,
+    /** 播放器在线字幕检索服务（迅雷 / SubtitleCat），两端传入；为 null 时隐藏在线字幕入口（iOS / 截图环境）。 */
+    val onlineSubtitles: OnlineSubtitleService? = null,
     /**
-     * 用 [scrapeHttpClientFactory] 的客户端建字幕源列表（jvmSharedMain 里实现，各端入口传入）。
-     * 列表顺序就是面板里「字幕源」下拉的顺序，第一项是默认源。
-     */
-    subtitleSourceFactory: ((HttpClient) -> List<SubtitleSourceOption>)? = null,
-    /**
-     * 翻译用的 HTTP 客户端。单独一个是因为刮削/字幕客户端压了 30 秒超时，
+     * 翻译用的 HTTP 客户端。单独一个是因为刮削客户端压了 30 秒超时，
      * 而一次翻 550 字可能要几十秒，用同一个会被自己的超时切断。
      */
     translationHttpClientFactory: (() -> HttpClient)? = null,
@@ -247,20 +242,21 @@ class PikoServices(
 
     private var taskCenterAccount: String? = null
     private var taskCenterState: dev.piko.shared.state.TransfersState? = null
-    val taskCenter: dev.piko.shared.state.TransfersState
-        get() {
-            val account = requireNotNull(driveRepository.currentAccount)
-            if (taskCenterAccount != account || taskCenterState == null) {
-                taskCenterAccount = account
-                taskCenterState = dev.piko.shared.state.TransfersState(
-                    downloadManager, taskRepository, offlinePacks, fileExecutionScopes.forAccount(account),
-                    driveRepository, uploadManager, instantSaveRecords, account, archiveExtractSession,
-                    folderVaultSession, listsServerWork = true, fileWrites = fileWrites,
-                    receiving = receivingActivity,
-                )
-            }
-            return requireNotNull(taskCenterState)
+    internal fun taskCenterFor(account: String): dev.piko.shared.state.TransfersState {
+        if (taskCenterAccount != account || taskCenterState == null) {
+            taskCenterAccount = account
+            taskCenterState = dev.piko.shared.state.TransfersState(
+                downloadManager, taskRepository, offlinePacks, fileExecutionScopes.forAccount(account),
+                driveRepository, uploadManager, instantSaveRecords, account, archiveExtractSession,
+                folderVaultSession, listsServerWork = true, fileWrites = fileWrites,
+                receiving = receivingActivity,
+            )
         }
+        return requireNotNull(taskCenterState)
+    }
+
+    val taskCenter: dev.piko.shared.state.TransfersState
+        get() = taskCenterFor(requireNotNull(driveRepository.currentAccount))
 
     val moveHistory = MoveHistory(preferences, driveRepository, backgroundScope)
 
@@ -272,6 +268,9 @@ class PikoServices(
         cacheStore,
         backgroundScope,
         preferences.settingsSyncFlow,
+        // 翻译 Key 等机密项跟着设置走，但要加密：密钥由账号密码派生
+        cipher = syncCipher,
+        passwordOf = clientManager::savedPassword,
     )
         .also { it.start() }
     private val vaultTreeSync = VaultTreeSync(clientManager, driveRepository, backgroundScope, preferences.settingsSyncFlow)
@@ -284,6 +283,16 @@ class PikoServices(
         .also { it.start() }
     val pinnedTabSync = PinnedTabSync(clientManager, driveRepository, driveWorkspace.pinnedTabs, backgroundScope, preferences.settingsSyncFlow)
         .also { it.start() }
+    val subtitleCalibrations = dev.piko.shared.data.SubtitleCalibrationProfileStore(cacheStore, backgroundScope)
+        .also { it.switchAccount(clientManager.currentClient.value?.account) }
+    val subtitleCalibrationSync = dev.piko.shared.sync.SubtitleCalibrationSync(
+        clientManager,
+        driveRepository,
+        subtitleCalibrations,
+        backgroundScope,
+        preferences.settingsSyncFlow,
+    ).also { it.start() }
+    val driveSubtitleSaver = dev.piko.shared.media.subtitle.DriveSubtitleSaver(driveRepository)
 
     // 进程刚启动时各 Sync.start() 已经发起了首轮同步，初始化为当前时刻可避免开屏窗口首次获得焦点时立刻重复跑第二轮同步
     @Volatile
@@ -294,6 +303,7 @@ class PikoServices(
         kotlinx.coroutines.coroutineScope {
             launch { settingsSync.syncNow() }
             launch { pinnedTabSync.syncNow() }
+            launch { subtitleCalibrationSync.syncNow() }
             launch { vaultTreeSync.syncNow() }
             launch { vaultStarSync.syncNow() }
             launch { vaultOpsSync.syncNow() }
@@ -334,6 +344,7 @@ class PikoServices(
             if (clientManager.currentClient.value != null && preferences.settingsSyncFlow.first()) {
                 io.github.nihildigit.pikpak.withApiPriority(io.github.nihildigit.pikpak.ApiRequestPriority.BACKGROUND) {
                     pinnedTabSync.syncNow()
+                    subtitleCalibrationSync.syncNow()
                     vaultOpsSync.syncIfEnabled()
                     settingsSync.syncNow()
                     metaTubeSync?.syncNow()
@@ -473,15 +484,10 @@ class PikoServices(
      * （JavBus 直抓那条路已删除——反爬与图片防盗链都绕不过去）。
      */
     val libraryScraper: LibraryScraper? = libraryStore?.let {
-        scrapeHttpClientFactory?.let { http -> MetaTubeScraper(platformPreferences, http) }
+        // 必须用带账号作用域的 preferences：MetaTube 地址与令牌按账号存，
+        // 平台偏好里的全局旧槽位在新装设备上是空的
+        scrapeHttpClientFactory?.let { http -> MetaTubeScraper(preferences, http) }
     }
-    /** 可搜的字幕源，面板上的「字幕源」下拉按这个列表铺；空列表表示这台机器上没有可用的源。 */
-    val subtitleSources: List<SubtitleSourceOption> = scrapeHttpClientFactory?.let { http ->
-        subtitleSourceFactory?.invoke(http())
-    }.orEmpty()
-
-    /** 默认源（列表第一个）。旧调用点只认一个源时用它。 */
-    val subtitleSource: SubtitleSource? = subtitleSources.firstOrNull()?.source
     val subtitleSaver: SubtitleFileSaver? = subtitleSaver
 
     /**
@@ -516,7 +522,7 @@ class PikoServices(
             clients = clientManager,
             store = store,
             scraper = libraryScraper,
-            metaTubeBase = { platformPreferences.metaTubeUrlFlow.first().trim() },
+            metaTubeBase = { preferences.metaTubeUrlFlow.first().trim() },
             translation = translation,
             // 传取值函数：这个状态在启动时就建好，那时多半还没登录，
             // 直接存实例会一直拿着「未登录」占位对象
@@ -532,6 +538,22 @@ class PikoServices(
             autoEnrichOnLaunch = { preferences.autoEnrichOnLaunchFlow.first() },
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
         )
+    }
+
+    /**
+     * 刚登录/重装时 MetaTube 地址要等加密同步把云端 `metatube-*.json` 拉下来才写进账号槽位。
+     * 若进海报墙那会儿地址还是空的，补刮探测失败会跳过整轮；这里等地址从空变为非空再补一轮，
+     * 不用等下次回到前台或重新扫描。
+     */
+    init {
+        backgroundScope.launch {
+            var wasEmpty = false
+            preferences.metaTubeUrlFlow.collectLatest { url ->
+                val empty = url.trim().isEmpty()
+                if (!empty && wasEmpty) posterWall?.enrich(silent = true)
+                wasEmpty = empty
+            }
+        }
     }
 
     /**
@@ -581,33 +603,42 @@ class PikoServices(
     }
 
     val instantSaveRecords = InstantSaveRecords(clientManager, cacheStore, backgroundScope)
-    val receivingActivity by lazy { dev.piko.shared.presentation.ReceivingActivity(instantSaveRecords, uploadManager, instantMagnetRepository.offlineSubmissions, archiveExtractSession, offlinePacks, backgroundScope) }
+    // 主线程且与进程同寿：会话在这个作用域上改 Compose 状态，离开网盘页后解压仍要继续。
+    // 这些进程级 Compose 状态持有者须在全局快照中预创建，避免首次在 snapshotFlow 的只读快照或未提交的组合快照里惰性实例化后跨快照读取崩溃。
+    val archiveExtractSession: ArchiveExtractSession = ArchiveExtractSession(
+        clientProvider = clientManager,
+        driveRepository = driveRepository,
+        vault = archivePasswords,
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+    )
 
-    val instantSession: InstantSession by lazy {
-        InstantSession(
-            newScope = { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) },
-            newState = { scope, magnet ->
-                InstantSheetState(
-                    instantMagnetRepository,
-                    driveRepository,
-                    preferences,
-                    previewTempFolder,
-                    offlinePacks,
-                    instantSaveRecords,
-                    scope,
-                    magnet,
-                    saveTargetContext = saveTargets.context,
-                )
-            },
-            newStateForDraft = { scope, saveScope, magnet, target ->
-                InstantSheetState(
-                    instantMagnetRepository, driveRepository, preferences, previewTempFolder,
-                    offlinePacks, instantSaveRecords, scope, magnet,
-                    saveTargetContext = target, saveScope = saveScope,
-                )
-            },
-        )
-    }
+    val receivingActivity = dev.piko.shared.presentation.ReceivingActivity(
+        instantSaveRecords, uploadManager, instantMagnetRepository.offlineSubmissions, archiveExtractSession, offlinePacks, backgroundScope,
+    )
+
+    val instantSession: InstantSession = InstantSession(
+        newScope = { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) },
+        newState = { scope, magnet ->
+            InstantSheetState(
+                instantMagnetRepository,
+                driveRepository,
+                preferences,
+                previewTempFolder,
+                offlinePacks,
+                instantSaveRecords,
+                scope,
+                magnet,
+                saveTargetContext = saveTargets.context,
+            )
+        },
+        newStateForDraft = { scope, saveScope, magnet, target ->
+            InstantSheetState(
+                instantMagnetRepository, driveRepository, preferences, previewTempFolder,
+                offlinePacks, instantSaveRecords, scope, magnet,
+                saveTargetContext = target, saveScope = saveScope,
+            )
+        },
+    )
 
     val addLink by lazy { dev.piko.shared.presentation.AddLinkViewModel(instantSession) }
 
@@ -629,28 +660,18 @@ class PikoServices(
 
     val duplicateSession: DuplicateSession by lazy { newDuplicateSession() }
 
-    // 主线程且与进程同寿：会话在这个作用域上改 Compose 状态，离开网盘页后解压仍要继续
-    val archiveExtractSession: ArchiveExtractSession by lazy {
-        ArchiveExtractSession(
-            clientProvider = clientManager,
-            driveRepository = driveRepository,
-            vault = archivePasswords,
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
-        )
-    }
-
     // 网盘页重建后，进过的压缩包的密码与列过的层还在，见 ArchiveBrowser
     val archiveBrowser: ArchiveBrowser by lazy {
         ArchiveBrowser(clientManager, archivePasswords, scratchFolder = { owner -> previewTempFolder.folderId(owner) })
     }
 
-    // 主线程且与进程同寿：离开网盘页后归档仍要继续
-    val folderVaultSession: FolderVaultSession by lazy {
-        FolderVaultSession(driveRepository, CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)).also { session ->
-            session.conflictReason = { targets ->
-                val commands = dev.piko.shared.presentation.FileCommands(driveRepository, fileWrites, vault = session, receiving = receivingActivity)
-                (commands.vaultAvailability(targets) as? dev.piko.shared.presentation.ActionAvailability.Blocked)?.reason
-            }
+    // 主线程且与进程同寿：离开网盘页后归档仍要继续（在全局快照中预创建，避免被 snapshotFlow 首次触发）
+    val folderVaultSession: FolderVaultSession = FolderVaultSession(
+        driveRepository, CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+    ).also { session ->
+        session.conflictReason = { targets ->
+            val commands = dev.piko.shared.presentation.FileCommands(driveRepository, fileWrites, vault = session, receiving = receivingActivity)
+            (commands.vaultAvailability(targets) as? dev.piko.shared.presentation.ActionAvailability.Blocked)?.reason
         }
     }
 
@@ -682,9 +703,21 @@ class PikoServices(
     }
 
     init {
+        backgroundScope.launch {
+            clientManager.currentClient.collect { client ->
+                subtitleCalibrations.switchAccount(client?.account)
+            }
+        }
+        val mainSessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        // 登录或切号瞬间在主线程全局快照里预热 taskCenter，避免首次在 snapshotFlow 的只读快照或未提交的组合快照中创建 TransfersState
+        mainSessionScope.launch {
+            clientManager.currentClient.collect { client ->
+                if (client != null) taskCenterFor(client.account)
+            }
+        }
         // 未完成的添加链接、查重、解压、片段下载、信息流与归档都属于上一个账号：保存目标、文件 ID 都是那边的。
         // 主线程上当场结束，会话的状态只在主线程上改
-        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launchOnAccountLeave(clientManager) { left ->
+        mainSessionScope.launchOnAccountLeave(clientManager) { left ->
             val transition = if (clientManager.currentClient.value == null) "Signed out" else "Switched account"
             PikoLog.i(TAG, "$transition: ending process-scoped sessions for previous account")
             presentationStores.leave(left)
@@ -696,6 +729,7 @@ class PikoServices(
             instantMagnetRepository.offlineSubmissions.clear(left)
             driveRepository.localMounts.access?.cancelPending()
             driveRepository.enterAccount(clientManager.currentClient.value?.account)
+            subtitleCalibrations.switchAccount(clientManager.currentClient.value?.account)
             _fileHighlightRequested.value?.takeIf { it.account == left }?.let(::consumeFileHighlight)
             instantSession.clear()
             duplicateSessions.toList().forEach { it.end() }

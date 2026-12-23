@@ -107,13 +107,17 @@ val PlayableMediaInfo.transcodeName: String?
     get() = if (isOrigin) null else availableVariants.firstOrNull { it.mediaId == mediaId }?.qualityName
 
 /**
- * 画面高度不超过 [maxHeight] 的可读转码里最大的一档。没有返回 null，调用方退回原画：
- * 上限是为了省流量，挑一档更高的转码违背本意，原画至少是用户本来就会看到的。
+ * 按画面高度上限 [maxHeight] 挑一档可读转码，规则与下载一致（见 downloadQualityOrder）：
+ * 优先取不高于上限的最高一档；没有更低的档时取高于上限的最低一档（逐级往上，而不是直接跳原画）；
+ * 完全没有可用转码时才返回 null，由调用方退回原画。
  */
-fun List<MediaVariant>.transcodeNameAtMost(maxHeight: Int): String? = this
-    .filter { !it.isOrigin && it.video != null && it.link.url.isNotBlank() && (it.video?.height ?: 0) <= maxHeight }
-    .maxByOrNull { it.video?.height ?: 0 }
-    ?.qualityName
+fun List<MediaVariant>.transcodeNameAtMost(maxHeight: Int): String? {
+    val usable = filter { !it.isOrigin && it.video != null && it.link.url.isNotBlank() && it.qualityName != null }
+    val within = usable.filter { (it.video?.height ?: 0) <= maxHeight }
+    return (within.maxByOrNull { it.video?.height ?: 0 }
+        ?: usable.filter { (it.video?.height ?: 0) > maxHeight }.minByOrNull { it.video?.height ?: 0 })
+        ?.qualityName
+}
 
 private val InactivePlaybackReactivation: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow()
 
@@ -815,6 +819,35 @@ internal class PlaybackSessionPreparer(
             probeOne(name, variant.mediaId, size)
         }
         return coverage to windowCached
+    }
+
+    suspend fun cachedByteRanges(
+        info: PlayableMediaInfo,
+        mediaId: String? = null,
+    ): List<LongRange> {
+        val pool = fileCachePoolProvider() ?: return emptyList()
+        val owner = currentClientOrNull() ?: return emptyList()
+        val gcid = info.gcid.takeIf { it.isNotBlank() } ?: return emptyList()
+        val totalBytes = if (mediaId == null) {
+            info.originalSizeBytes.takeIf { it > 0L }
+                ?: info.sizeBytes.takeIf { info.isOrigin && it > 0L }
+                ?: 0L
+        } else {
+            val contentSize = info.originalSizeBytes.takeIf { it > 0L } ?: info.sizeBytes
+            val sink = metadataSinkProvider()
+            val content = sink?.lookupContentByFileId(owner, info.fileId)
+                ?: sink?.lookupContent(owner, gcid, contentSize)
+            content?.transcodes?.firstOrNull { it.mediaId == mediaId }?.streamSizeBytes?.takeIf { it > 0L }
+                ?: info.sizeBytes.takeIf { !info.isOrigin && info.mediaId == mediaId && it > 0L }
+                ?: 0L
+        }
+        if (totalBytes <= 0L) return emptyList()
+        return pool.cachedByteRanges(
+            account = owner.account,
+            gcid = gcid,
+            totalBytes = totalBytes,
+            mediaId = mediaId,
+        )
     }
 
     suspend fun openProxyStream(

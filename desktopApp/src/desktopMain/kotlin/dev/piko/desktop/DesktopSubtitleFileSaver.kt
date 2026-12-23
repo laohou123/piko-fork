@@ -10,7 +10,7 @@ import java.io.File
  */
 class DesktopSubtitleFileSaver : SubtitleFileSaver {
     override suspend fun save(fileName: String, bytes: ByteArray): String? {
-        // 文件名由 SubtitleSearchState 用「番号.语言.srt」拼成，仍要防路径穿越
+        // 文件名由字幕翻译等用「番号.语言.srt」拼成，仍要防路径穿越
         val safeName = fileName.substringAfterLast('/').substringAfterLast('\\')
         val directory = PikoHome.root.resolve("cache/subtitles").toFile().apply { mkdirs() }
         val file = File(directory, safeName)

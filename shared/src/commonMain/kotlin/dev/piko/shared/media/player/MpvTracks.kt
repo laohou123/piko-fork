@@ -37,6 +37,7 @@ fun readMpvTracks(property: (String) -> String?): MpvTrackSnapshot {
             externalFilename = if (isExternal) property("$prefix/external-filename")?.takeIf { it.isNotBlank() } else null,
             codec = codec,
             isImage = isImage,
+            streamIndex = property("$prefix/ff-index")?.toIntOrNull(),
         )
         val selected = property("$prefix/selected") == "yes"
         when (type) {
@@ -128,6 +129,20 @@ fun imageSubtitleFormatLabel(codec: String?): String? {
         normalized == "xsub" -> "XSUB"
         else -> null
     }
+}
+
+/** 判断字幕轨是否属于 ASS / SSA 特效字幕（自带字体、字号与底色样式，需显式覆盖才会应用自定义样式）。 */
+fun isAssSubtitleTrack(track: MediaTrack): Boolean {
+    if (track.isImage) return false
+    val codec = track.codec?.trim()?.lowercase()
+    if (codec == "ass" || codec == "ssa") return true
+    val ext = track.externalFilename
+        ?.substringBefore('?')
+        ?.substringBefore('#')
+        ?.substringAfterLast('.')
+        ?.trim()
+        ?.lowercase()
+    return ext == "ass" || ext == "ssa"
 }
 
 /**

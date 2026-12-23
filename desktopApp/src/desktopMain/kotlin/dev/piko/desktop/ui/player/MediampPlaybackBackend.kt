@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.piko.desktop.LinuxDesktop
+import dev.piko.desktop.DesktopSubtitleFontStore
 import dev.piko.desktop.isLinux
 import dev.piko.desktop.isMacOs
 import dev.piko.shared.log.PikoLog
@@ -20,6 +21,8 @@ import dev.piko.shared.media.player.PlayerAspectRatio
 import dev.piko.shared.media.player.SubtitleFontPreset
 import dev.piko.shared.media.player.SubtitleStylePrefs
 import dev.piko.shared.media.player.VideoCropRegion
+import dev.piko.shared.media.player.clampSubtitleDelayMillis
+import dev.piko.shared.media.player.formatMpvSubtitleDelaySeconds
 import org.jetbrains.skia.FontMgr
 import kotlin.math.ln
 import dev.piko.shared.media.player.mpvSubtitleAddCommands
@@ -135,6 +138,8 @@ internal class MediampPlaybackBackend(
 
     // 当前文件的外挂字幕，Ready 之后再挂：MediaMP 打开文件时不看 MediaExtraFiles
     private var pendingSubtitles: List<ExternalSubtitle> = emptyList()
+    private var currentSubtitleDelayMillis: Long = 0L
+    private var appliedImportedFontsVersion: Long = -1L
 
     // MediaMP 读到的轨道，只在取不到 mpv 句柄时用来兜底
     private var audioCandidates: List<AudioTrack> = emptyList()
@@ -153,12 +158,14 @@ internal class MediampPlaybackBackend(
         // onPropertyChange，恢复原始未防护监听器会导致跨 JNI 抛异常刷出错误日志。
         runCatching { mpv?.setEventListener(NO_OP_EVENT_LISTENER) }
         awaitingReady = false
+        fileLoaded = false
         subtitlesAttached = false
         manualSeeking = false
     }
 
     // 正常播放时在 scope 的调度器（Compose 主线程）上读写，关闭时由后台清理回调复位。
     private var awaitingReady by mutableStateOf(false)
+    private var fileLoaded = false
     private var subtitlesAttached = false
     private var hasNativeEventHook = false
 
@@ -247,8 +254,7 @@ internal class MediampPlaybackBackend(
                 if (closing) return@collect
                 isPlaying = state.playWhenReady
                 playerBuffering = state.isLoadingOrBuffering
-                if (awaitingReady && !subtitlesAttached && state.isMediaLoaded) {
-                    subtitlesAttached = true
+                if (!hasNativeEventHook && awaitingReady && !subtitlesAttached && state.isMediaLoaded && !state.isLoadingOrBuffering) {
                     attachPendingSubtitles()
                 }
                 if (!hasNativeEventHook && awaitingReady && state.isMediaLoaded && !state.isLoadingOrBuffering) {
@@ -307,6 +313,7 @@ internal class MediampPlaybackBackend(
         awaitingReady = true
         nativeInstanceId?.let(MpvLogBridge::clearHandle)
         PikoLog.d("Player", "Opening playback session: instance=${nativeInstanceId?.toString(16)}, generation=$playbackGeneration, preview=$preview")
+        fileLoaded = false
         subtitlesAttached = false
         manualSeeking = false
         manualSeekGen++
@@ -315,6 +322,7 @@ internal class MediampPlaybackBackend(
         if (!preview) {
             mpv?.setPropertyString("slang", mpvSubtitleLanguages())
             mpv?.setPropertyString("sub-codepage", mpvSubtitleCodepage())
+            mpv?.setPropertyString("sub-delay", formatMpvSubtitleDelaySeconds(currentSubtitleDelayMillis))
             val isMpegTsTranscode = target is PlaybackTarget.Url && target.isMpegTsTranscode
             if (isMpegTsTranscode) {
                 mpv?.setPropertyString("demuxer-lavf-probesize", "$MPEGTS_TRANSCODE_PROBE_BYTES")
@@ -362,6 +370,7 @@ internal class MediampPlaybackBackend(
         val handle = mpv
         if (handle != null) {
             handle.setPropertyString("sid", id ?: "no")
+            metadataFeature?.let(::refreshTracks)
         } else {
             val group = metadataFeature?.subtitleTracks ?: return
             val track = id?.let { wanted -> subtitleCandidates.firstOrNull { it.internalId == wanted } ?: return }
@@ -375,26 +384,71 @@ internal class MediampPlaybackBackend(
     override val canAddSubtitle: Boolean get() = mpv != null
 
     /**
-     * 开播之后照样能挂：自动的那几条本来就是在 Ready 之后 sub-add 的，不必为一条新字幕重开文件。
-     * 还在打开时排进 Ready 那一批。
+     * 开播之后照样能挂：自动的那几条本来就是在 FILE_LOADED 之后 sub-add 的，不必为一条新字幕重开文件。
+     * 还在打开或处于 idle 时排进待挂载队列，等 FILE_LOADED 后统一挂载。
      */
     override fun addSubtitle(subtitle: ExternalSubtitle) {
         if (closing) return
         val handle = mpv ?: return
-        if (awaitingReady) {
+        val isIdle = runCatching { handle.getPropertyString("idle-active") == "yes" }.getOrDefault(false)
+        val notReadyForDirectAttach = if (hasNativeEventHook) !fileLoaded else awaitingReady
+        if (notReadyForDirectAttach || isIdle) {
             pendingSubtitles = pendingSubtitles + subtitle
             return
         }
-        handle.command(*mpvSubtitleSelectCommand(subtitle))
+        val ok = runCatching { handle.command(*mpvSubtitleSelectCommand(subtitle)) }.getOrDefault(false)
+        if (ok) {
+            metadataFeature?.let(::refreshTracks)
+        } else if (notReadyForDirectAttach || awaitingReady) {
+            pendingSubtitles = pendingSubtitles + subtitle
+        }
     }
+
+    override fun removeSubtitle(id: String) {
+        if (closing) return
+        val handle = mpv ?: return
+        val notReadyForRemove = if (hasNativeEventHook) !fileLoaded else awaitingReady
+        if (notReadyForRemove) {
+            return
+        }
+        runCatching { handle.command("sub-remove", id) }
+        metadataFeature?.let(::refreshTracks)
+    }
+
+    override val supportsSubtitleStyle: Boolean get() = mpv != null && !preview
 
     override fun setSubtitleStyle(style: SubtitleStylePrefs) {
         if (closing || preview) return
         applySubtitleStyleProperties(style)
     }
 
+    override val supportsSubtitleDelay: Boolean get() = mpv != null && !preview
+
+    override fun setSubtitleDelay(delayMillis: Long) {
+        if (closing || preview) return
+        val clamped = clampSubtitleDelayMillis(delayMillis)
+        currentSubtitleDelayMillis = clamped
+        mpv?.setPropertyString("sub-delay", formatMpvSubtitleDelaySeconds(clamped))
+    }
+
     private fun applySubtitleStyleProperties(style: SubtitleStylePrefs) {
         val handle = mpv ?: return
+        val store = DesktopSubtitleFontStore
+        val version = store.version
+        if (version != appliedImportedFontsVersion) {
+            val importedFonts = store.listFonts()
+            val updatedVersion = store.version
+            if (importedFonts.isNotEmpty()) {
+                val fontsDirPath = store.dir.absolutePath
+                if (appliedImportedFontsVersion >= 0L) {
+                    runCatching { handle.setPropertyString("sub-fonts-dir", "") }
+                }
+                runCatching { handle.setPropertyString("sub-fonts-dir", fontsDirPath) }
+            } else if (appliedImportedFontsVersion >= 0L) {
+                runCatching { handle.setPropertyString("sub-fonts-dir", "") }
+            }
+            appliedImportedFontsVersion = updatedVersion
+        }
         style.toMpvProperties(
             platformDefaultFont = SUBTITLE_FALLBACK_FONT,
             resolveFontFamily = ::resolveDesktopSubtitleFont,
@@ -426,12 +480,17 @@ internal class MediampPlaybackBackend(
 
     private fun attachPendingSubtitles() {
         if (closing) return
+        val handle = mpv ?: return
+        if (runCatching { handle.getPropertyString("idle-active") == "yes" }.getOrDefault(false)) {
+            return
+        }
+        subtitlesAttached = true
         val subtitles = pendingSubtitles
         pendingSubtitles = emptyList()
-        val handle = mpv ?: return
         if (subtitles.isEmpty()) return
         val hasSelected = readMpvTracks { handle.getPropertyString(it) }.selectedSubtitleId != null
         mpvSubtitleAddCommands(subtitles, hasSelected).forEach { handle.command(*it) }
+        metadataFeature?.let(::refreshTracks)
     }
 
     private fun installPlaybackEvents() {
@@ -479,6 +538,15 @@ internal class MediampPlaybackBackend(
                     if (closing) return
                     val generation = playbackGeneration
                     runCatching { delegate.onEvent(event) }
+                    if (event == MPVEvent.FILE_LOADED && !closing) {
+                        scope.launch {
+                            if (closing || generation != playbackGeneration) return@launch
+                            fileLoaded = true
+                            if (!subtitlesAttached || pendingSubtitles.isNotEmpty()) {
+                                attachPendingSubtitles()
+                            }
+                        }
+                    }
                     if (event == MPVEvent.PLAYBACK_RESTART && !closing) {
                         val nativeSeeking = runCatching { handle.getPropertyString("seeking") == "yes" }.getOrDefault(true)
                         val decoder = if (!preview && awaitingReady) runCatching { handle.getPropertyString("hwdec-current") }.getOrNull() else null
@@ -487,7 +555,10 @@ internal class MediampPlaybackBackend(
                             manualSeeking = false
                             if (awaitingReady) {
                                 awaitingReady = false
-                                if (!subtitlesAttached) { subtitlesAttached = true; attachPendingSubtitles() }
+                                fileLoaded = true
+                                if (!subtitlesAttached || pendingSubtitles.isNotEmpty()) {
+                                    attachPendingSubtitles()
+                                }
                                 decoder?.let { PikoLog.i("Player", "Active decoder: $it") }
                                 _events.emit(PlaybackBackendEvent.Ready)
                             }
@@ -518,6 +589,7 @@ internal class MediampPlaybackBackend(
 
     private fun stopOnMain() {
         awaitingReady = false
+        fileLoaded = false
         subtitlesAttached = false
         manualSeeking = false
         manualSeekGen++
@@ -776,7 +848,13 @@ private fun resolveDesktopSubtitleFont(style: SubtitleStylePrefs): String {
         }
         SubtitleFontPreset.Custom -> {
             val requested = style.customFontFamily?.trim().orEmpty()
-            if (requested.isNotEmpty() && desktopFontInstalled(requested)) requested else defaultFont
+            if (requested.isEmpty()) {
+                defaultFont
+            } else {
+                DesktopSubtitleFontStore.findFamily(requested)
+                    ?: requested.takeIf(::desktopFontInstalled)
+                    ?: defaultFont
+            }
         }
     }
 }

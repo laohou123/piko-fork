@@ -74,11 +74,10 @@ import dev.piko.download.DownloadStatus
 import dev.piko.download.DownloadTask
 import dev.piko.shared.data.FilePikoCacheStore
 import dev.piko.shared.data.streamingCodec
-import dev.piko.shared.library.SubtitleCatSource
-import dev.piko.shared.library.SubtitleSourceOption
-import dev.piko.shared.library.XunleiSubtitleSource
 import kotlinx.serialization.json.Json
 import dev.piko.shared.sync.JvmSyncCipher
+import dev.piko.shared.media.subtitle.OnlineSubtitleService
+import dev.piko.shared.network.createPikoAuxiliaryHttpClient
 import dev.piko.shared.scrape.MetaTubeService
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -989,7 +988,12 @@ private fun createServices(settings: DesktopSettingsStore, preferences: DesktopP
         storyboardCache = storyboardCache,
         cacheManager = cacheManager,
         syncCipher = JvmSyncCipher(),
-        metaTube = MetaTubeService(preferences, cacheStore = cacheStore, scope = appScope) {
+        // MetaTube 地址/令牌按账号存，云同步写入的是账号槽位；用账号作用域包装读当前账号
+        metaTube = MetaTubeService(
+            dev.piko.shared.data.AccountScopedPreferences(preferences, clientManager, cacheStore),
+            cacheStore = cacheStore,
+            scope = appScope,
+        ) {
             HttpClient(OkHttp) {
                 engine {
                     config {
@@ -1001,8 +1005,7 @@ private fun createServices(settings: DesktopSettingsStore, preferences: DesktopP
                 }
             }
         },
-        // 海报墙与刮削字幕：索引库按账号各一个 SQLite，刮削/字幕源共用一个客户端工厂。
-        // 带超时：源站不通时快速失败回 null，补刮计数为「没找到」，而不是无限期挂住
+        // 海报墙与刮削：索引库按账号各一个 SQLite，刮削源共用带超时的客户端工厂
         libraryDriverFactory = DesktopLibraryDriverFactory(),
         scrapeHttpClientFactory = {
             HttpClient(OkHttp) {
@@ -1013,12 +1016,18 @@ private fun createServices(settings: DesktopSettingsStore, preferences: DesktopP
                 }
             }
         },
-        // 字幕源按顺序排：第一个是面板默认选中的那个
-        subtitleSourceFactory = { http ->
-            listOf(
-                SubtitleSourceOption("subtitlecat", "SubtitleCat", SubtitleCatSource(http)),
-                SubtitleSourceOption("xunlei", "迅雷字幕", XunleiSubtitleSource(http)),
-            )
+        // 在线字幕搜索：上游 1.8.0 的在线检索服务（迅雷 / SubtitleCat 内置于服务）
+        onlineSubtitles = OnlineSubtitleService(preferences = preferences) {
+            createPikoAuxiliaryHttpClient(OkHttp) {
+                engine {
+                    config {
+                        dispatcher(okhttp3.Dispatcher().apply {
+                            maxRequests = 32
+                            maxRequestsPerHost = 8
+                        })
+                    }
+                }
+            }
         },
         translationHttpClientFactory = {
             // 翻译一次要几十秒，超时按分钟级给；真正的单批上限在 TranslationClient 里控

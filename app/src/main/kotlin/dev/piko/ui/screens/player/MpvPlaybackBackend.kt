@@ -31,6 +31,7 @@ import dev.piko.shared.media.player.VideoContentRect
 import dev.piko.shared.media.player.VideoCropRegion
 import dev.piko.shared.media.player.VideoZoom
 import dev.piko.shared.media.player.videoContentRect
+import dev.piko.shared.media.player.clampSubtitleDelayMillis
 import dev.piko.shared.media.player.mpvSubtitleAddCommands
 import dev.piko.shared.media.player.mpvSubtitleCodepage
 import dev.piko.shared.media.player.mpvSubtitleLanguages
@@ -47,6 +48,7 @@ import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
@@ -69,6 +71,8 @@ internal class MpvPlaybackBackend(
     private val headless: Boolean = false,
     /** 设置里的「硬件解码」，见 PikoUserPreferences.hardwareDecodingFlow。 */
     private val hardwareDecoding: Boolean = true,
+    /** 设置里的「视频渲染兼容模式」，开启时下发 gpu-dumb-mode=yes。 */
+    private val gpuCompatMode: Boolean = false,
     initialSubtitleStyle: SubtitleStylePrefs = SubtitleStylePrefs.DEFAULT,
 ) : PlaybackBackend, MPVLib.EventObserver, MPVLib.LogObserver {
 
@@ -137,6 +141,7 @@ internal class MpvPlaybackBackend(
 
     // 当前文件的外挂字幕，等 FILE_LOADED 再挂：loadfile 之前 sub-add 会挂到上一个文件上
     @Volatile private var pendingSubtitles: List<ExternalSubtitle> = emptyList()
+    @Volatile private var currentSubtitleDelayMillis: Long = 0L
 
     // 最近一次 loadfile 已到 FILE_LOADED。手动挂的字幕据此决定立即 sub-add 还是排进上面那一批
     @Volatile var fileLoaded = false
@@ -183,6 +188,8 @@ internal class MpvPlaybackBackend(
     @Volatile private var stopping = false
     private var transcodeProbeTightened = false
     @Volatile private var currentSubtitleStyle: SubtitleStylePrefs = initialSubtitleStyle.sanitize()
+    @Volatile private var appliedImportedFontsVersion: Long = -1L
+    private val appContext: Context = context.applicationContext ?: context
     private val hwdecFallback = AndroidHwdecFallbackState(hardwareDecoding)
     @Volatile private var lastLoadTarget: PlaybackTarget? = null
     @Volatile private var lastLoadPlayWhenReady: Boolean = true
@@ -200,6 +207,20 @@ internal class MpvPlaybackBackend(
         mpv.setOptionString("vo", if (headless) "null" else VIDEO_OUTPUT)
         mpv.setOptionString("gpu-context", "android")
         mpv.setOptionString("opengl-es", "yes")
+        // Android OpenGL ES 软解默认开启 Direct Rendering 会在 Mali/Exynos 驱动上导致零报错黑屏（mpv-android #508），
+        // 关闭后改走常规纹理上传；硬解路径不受此项影响
+        mpv.setOptionString("vd-lavc-dr", "no")
+        if (gpuCompatMode && !headless) {
+            // 跳过 FBO 与复杂着色器直接绘至默认帧缓冲，规避 Android 10 及以下 Mali 驱动黑屏（mpv-android #292）
+            mpv.setOptionString("gpu-dumb-mode", "yes")
+        }
+        if (loggedDeviceRenderConfig.compareAndSet(false, true)) {
+            PikoLog.d(
+                "Player",
+                "mpv render config (sdk=${Build.VERSION.SDK_INT}, hw=${Build.HARDWARE}, board=${Build.BOARD}, " +
+                    "vd-lavc-dr=no, gpu-dumb-mode=${if (gpuCompatMode && !headless) "yes" else "no"})",
+            )
+        }
         // 零拷贝的 mediacodec 走 AImageReader 与 vo=gpu 互通；老旧 AVI/MPEG-4 等编码自动走软解，
         // H.264/HEVC/VP8/VP9/AV1 保持硬件解码，运行期 MediaCodec 异常时亦会自动回退软解
         mpv.setOptionString("hwdec", if (hardwareDecoding) ANDROID_HWDEC_VALUE else "no")
@@ -332,11 +353,13 @@ internal class MpvPlaybackBackend(
         val isMpegTsTranscode = target is PlaybackTarget.Url && target.isMpegTsTranscode
         val slang = mpvSubtitleLanguages()
         val subCodepage = mpvSubtitleCodepage()
+        val subDelaySec = currentSubtitleDelayMillis / 1000.0
         onMpv {
             mpv.setPropertyString("hwdec", targetHwdec)
             if (!preview) {
                 mpv.setPropertyString("slang", slang)
                 mpv.setPropertyString("sub-codepage", subCodepage)
+                mpv.setPropertyDouble("sub-delay", subDelaySec)
                 if (isMpegTsTranscode) {
                     mpv.setPropertyString("demuxer-lavf-probesize", "$MPEGTS_TRANSCODE_PROBE_BYTES")
                     mpv.setPropertyString("demuxer-lavf-analyzeduration", "$MPEGTS_TRANSCODE_ANALYZE_SECONDS")
@@ -715,26 +738,35 @@ internal class MpvPlaybackBackend(
             pendingSubtitles = pendingSubtitles + subtitle
             return
         }
+        lastLoadSubtitles = lastLoadSubtitles + subtitle
         onMpv { mpv.command(mpvSubtitleSelectCommand(subtitle)) }
     }
 
     /**
-     * 卸掉一条外挂字幕文件（sub-remove 接 track-list 里的 id）。
+     * 卸掉一条外挂字幕（sub-remove 接 track-list 里的 id）。
      *
      * 删字幕文件前必须先走这里：轨道还挂着时画面在用那份流，文件删了也白删，
      * 面板里的字幕行也不会消失。track-list/count 变了会触发 [refreshTracks]，
-     * 列表与选中状态随之更新。
+     * 列表与选中状态随之更新。同时把它从 lastLoadSubtitles 里剔掉，
+     * 重开文件（换清晰度、重连）时不会把已删的字幕又挂回来。
      */
-    override fun removeSubtitle(trackId: String) {
-        if (released || preview) return
-        onMpv { mpv.command(arrayOf("sub-remove", trackId)) }
+    override fun removeSubtitle(id: String) {
+        if (released || preview || !fileLoaded) return
+        val removedTrack = subtitleTracks.firstOrNull { it.id == id }
+        val removedFilename = removedTrack?.externalFilename
+        if (removedFilename != null) {
+            lastLoadSubtitles = lastLoadSubtitles.filterNot { it.url == removedFilename }
+        }
+        onMpv { mpv.command(arrayOf("sub-remove", id)) }
     }
 
+    override val supportsSubtitleStyle: Boolean get() = !preview
     override fun setSubtitleStyle(style: SubtitleStylePrefs) {
         if (released || preview) return
         val sanitized = style.sanitize()
         currentSubtitleStyle = sanitized
         onMpv {
+            syncImportedFontsDir()
             sanitized.toMpvProperties(
                 platformDefaultFont = ANDROID_DEFAULT_SUBTITLE_FONT,
                 resolveFontFamily = { resolveAndroidSubtitleFont(it, allowDiskScan = true) },
@@ -744,13 +776,40 @@ internal class MpvPlaybackBackend(
         }
     }
 
+    private fun syncImportedFontsDir() {
+        val store = AndroidSubtitleFonts.importedStore(appContext)
+        val version = store.version
+        if (version == appliedImportedFontsVersion) return
+        val importedFonts = store.listFonts()
+        val updatedVersion = store.version
+        if (importedFonts.isNotEmpty()) {
+            if (appliedImportedFontsVersion >= 0L) {
+                runCatching { mpv.setPropertyString("sub-fonts-dir", "") }
+            }
+            runCatching { mpv.setPropertyString("sub-fonts-dir", store.dir.absolutePath) }
+        } else if (appliedImportedFontsVersion >= 0L) {
+            runCatching { mpv.setPropertyString("sub-fonts-dir", "") }
+        }
+        appliedImportedFontsVersion = updatedVersion
+    }
+
+    override val supportsSubtitleDelay: Boolean get() = !preview
+
+    override fun setSubtitleDelay(delayMillis: Long) {
+        if (released || preview) return
+        val clamped = clampSubtitleDelayMillis(delayMillis)
+        currentSubtitleDelayMillis = clamped
+        onMpv { mpv.setPropertyDouble("sub-delay", clamped / 1000.0) }
+    }
+
     private fun resolveAndroidSubtitleFont(style: SubtitleStylePrefs, allowDiskScan: Boolean): String = when (style.fontPreset) {
         SubtitleFontPreset.Default -> ANDROID_DEFAULT_SUBTITLE_FONT
         SubtitleFontPreset.Serif -> "serif"
         SubtitleFontPreset.Monospace -> "monospace"
-        SubtitleFontPreset.Custom -> style.customFontFamily
-            ?.let { if (allowDiskScan) AndroidSubtitleFonts.findInstalledFamily(it) else AndroidSubtitleFonts.findCachedFamily(it) }
-            ?: ANDROID_DEFAULT_SUBTITLE_FONT
+        SubtitleFontPreset.Custom -> style.customFontFamily?.let { requested ->
+            (if (allowDiskScan) AndroidSubtitleFonts.importedStore(appContext).findFamily(requested) else null)
+                ?: (if (allowDiskScan) AndroidSubtitleFonts.findInstalledFamily(requested) else AndroidSubtitleFonts.findCachedFamily(requested))
+        } ?: ANDROID_DEFAULT_SUBTITLE_FONT
     }
 
     override val supportsRotation: Boolean = true
@@ -1052,7 +1111,7 @@ internal class MpvPlaybackBackend(
             PikoLog.d("Player", "mpv audio output: ${mpv.getPropertyString("current-ao").orEmpty().ifEmpty { "none" }}, hwdec: $hwdec")
         }
         val summary = "mpv decoder state (preview=$preview, load=#$issuedLoads, surface=#$surfaceGeneration, trigger=$trigger): " +
-            "codec=${codec.ifEmpty { "unknown" }}, ${w}x$h, vo=${vo.ifEmpty { "none" }}, hwdec=$hwdec"
+            "codec=${codec.ifEmpty { "unknown" }}, ${w}x$h, vo=${vo.ifEmpty { "none" }}, hwdec=$hwdec, dumb=${if (gpuCompatMode) "yes" else "no"}"
         if (hardwareDecoding && !hwdecFallback.forcedSoftwareForCurrentFile && !headless && (hwdec == "no" || hwdec == "none") && codec.isNotEmpty()) {
             PikoLog.w("Player", summary)
         } else {
@@ -1196,6 +1255,7 @@ internal class MpvPlaybackBackend(
         // 够盖住一组交替刷的句子，又不至于把隔了很久再出现的同一个问题也吞掉
         const val RECENT_MPV_LINES = 16
         const val SPEED_SETTLE_NANOS = 400_000_000L
+        val loggedDeviceRenderConfig = AtomicBoolean(false)
     }
 }
 
@@ -1218,19 +1278,21 @@ internal object MpvConfig {
             val appContext = context.applicationContext ?: context
             val dir = File(appContext.filesDir, "mpv").apply { mkdirs() }
             val cacheDir = File(appContext.cacheDir, "fontconfig").apply { mkdirs() }
+            val customFontsDir = AndroidSubtitleFonts.importedStore(appContext).dir.apply { mkdirs() }
             val fontsConf = File(dir, "fonts.conf")
-            val content = fontsConfig(cacheDir)
+            val content = fontsConfig(cacheDir, customFontsDir)
             if (!fontsConf.exists() || fontsConf.readText() != content) fontsConf.writeText(content)
             dir.also { preparedDir = it }
         }
     }
 
-    private fun fontsConfig(cacheDir: File) = """
+    private fun fontsConfig(cacheDir: File, customFontsDir: File) = """
         <?xml version="1.0"?>
         <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
         <fontconfig>
           <dir>/system/fonts</dir>
           <dir>/product/fonts</dir>
+          <dir>${customFontsDir.absolutePath}</dir>
           <cachedir>${cacheDir.absolutePath}</cachedir>
           <alias>
             <family>sans-serif</family>

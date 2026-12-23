@@ -1027,10 +1027,8 @@ fun WorkDetailScreen(
     }
 
     subtitleFile?.let { file ->
-        SubtitleSearchSheet(
-            code = code,
-            targetFolderId = file.folderId,
-            targetFolderName = "视频所在目录",
+        OnlineSubtitleSearchSheet(
+            file = file,
             onDismissRequest = { subtitleFile = null },
         )
     }
@@ -1124,8 +1122,8 @@ private fun WorkPreview(
         if (url.isNotBlank() && !failed) {
             videoPreview.Surface(player, Modifier.fillMaxSize())
             if (player.isBuffering) CircularProgressIndicator(color = Color.White)
-            // 右上角标出实际在放的档位：设置里选 480P 但该片只生成了 1080P 转码时，
-            // 挑不到 ≤480 的档会按原画播，这里能一眼看出来
+            // 右上角标出实际在放的档位：设置里选 480P 但该片只有 720P/1080P 转码时，
+            // 会逐级选最接近的 720P，这里能一眼看出来实际放的是哪档
             prepared?.let { p ->
                 val label = if (p.info.isOrigin) "原画" else "${p.info.currentResolution}P"
                 Text(
