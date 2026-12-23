@@ -10,6 +10,7 @@ import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.OndemandVideo
 import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material.icons.outlined.SwipeVertical
@@ -94,8 +95,11 @@ internal fun hasBrowseSectionMatches(searchQuery: String): Boolean {
     val matchHwDec = match("硬件解码", "Hardware decoding", "mpv", "hwdec", "ハードウェアデコード", "하드웨어 디코딩", "硬體解碼")
     val matchClipAuto = match("信息流自动续播", "Auto-extend feed clips", "clips", "feed", "フィード", "피드 클립", "資訊流自動續播")
     val matchExitConfirm = match("退出瀑布流与信息流时确认", "Confirm before exiting", "gallery", "clips", "feed", "瀑布流", "信息流", "退出确认", "終了時に確認", "종료 시 확인", "結束時確認")
+    val matchPosterAutoPreview = match("详情页自动预览", "Detail page auto preview", "詳細ページの自動プレビュー", "상세 페이지 자동 미리 보기", "詳情頁自動預覽")
+    val matchPosterPreviewQuality = match("预览清晰度", "Preview quality", "プレビュー画質", "미리 보기 화질", "預覽畫質")
     return matchParse || matchHeuristic || matchBlur || matchFoldersFirst || matchPerFolderSort ||
-        matchPlayQuality || matchResumePlayback || matchReplacePlayerWindow || matchHwDec || matchClipAuto || matchExitConfirm
+        matchPlayQuality || matchResumePlayback || matchReplacePlayerWindow || matchHwDec || matchClipAuto || matchExitConfirm ||
+        matchPosterAutoPreview || matchPosterPreviewQuality
 }
 
 @Composable
@@ -141,7 +145,11 @@ internal fun BrowseSettingsSection(
     val skipFeedExitConfirm by sessionManager.skipFeedExitConfirmFlow.collectAsStateWithLifecycle(
         initialValue = sessionManager.currentSnapshot.skipFeedExitConfirm,
     )
+    // 详情页顶部是否自动播放作品预览片，以及预览片最高画面高度（0 = 自动/原画）
+    val isPosterAutoPreviewEnabled by sessionManager.posterAutoPreviewFlow.collectAsStateWithLifecycle(initialValue = true)
+    val isPosterPreviewMaxHeight by sessionManager.posterPreviewMaxHeightFlow.collectAsStateWithLifecycle(initialValue = 0)
     var showPlaybackQuality by remember { mutableStateOf(false) }
+    var showPreviewQuality by remember { mutableStateOf(false) }
     val playbackMaxHeight by sessionManager.playbackMaxHeightFlow.collectAsStateWithLifecycle(
         initialValue = sessionManager.currentSnapshot.playbackMaxHeight,
     )
@@ -152,6 +160,26 @@ internal fun BrowseSettingsSection(
             onSelect = { height -> if (height != null) scope.launch { sessionManager.setPlaybackMaxHeight(height) } },
             onDismiss = { showPlaybackQuality = false },
             showAutoOption = true,
+        )
+    }
+
+    if (showPreviewQuality) {
+        PlaybackQualityDialog(
+            maxHeight = isPosterPreviewMaxHeight,
+            onSelect = { height ->
+                showPreviewQuality = false
+                scope.launch { sessionManager.setPosterPreviewMaxHeight(height ?: 0) }
+            },
+            onDismiss = { showPreviewQuality = false },
+            title = tr("预览清晰度", "Preview quality", "プレビュー画質", "미리 보기 화질", "預覽畫質"),
+            description = tr(
+                "详情页顶部预览片取多高的画面。预览只为看一眼，降档能省流量与解码开销。",
+                "Maximum resolution for the auto-preview at the top of a title's detail page. Lower quality saves data and decoding cost.",
+                "作品詳細ページ上部の自動プレビューで使う最大解像度。低くすると通信量とデコード負荷を抑えられます。",
+                "작품 상세 페이지 상단 자동 미리 보기의 최대 해상도입니다. 낮추면 데이터와 디코딩 부담을 줄일 수 있습니다.",
+                "作品詳情頁頂部自動預覽使用的最高解析度。調低可節省流量與解碼耗電。",
+            ),
+            unsetLabel = tr("自动（原画）", "Auto (original)", "自動（オリジナル）", "자동 (원본)", "自動（原畫）"),
         )
     }
 
@@ -170,7 +198,10 @@ internal fun BrowseSettingsSection(
     val matchHwDec = match("硬件解码", "Hardware decoding", "mpv", "hwdec", "ハードウェアデコード", "하드웨어 디코딩", "硬體解碼")
     val matchClipAuto = match("信息流自动续播", "Auto-extend feed clips", "clips", "feed", "フィード", "피드 클립", "資訊流自動續播")
     val matchExitConfirm = match("退出瀑布流与信息流时确认", "Confirm before exiting", "gallery", "clips", "feed", "瀑布流", "信息流", "退出确认", "終了時に確認", "종료 시 확인", "結束時確認")
-    val matchPlayGroup = matchPlayQuality || matchResumePlayback || matchReplacePlayerWindow || matchHwDec || matchClipAuto || matchExitConfirm
+    val matchPosterAutoPreview = match("详情页自动预览", "Detail page auto preview", "詳細ページの自動プレビュー", "상세 페이지 자동 미리 보기", "詳情頁自動預覽")
+    val matchPosterPreviewQuality = match("预览清晰度", "Preview quality", "プレビュー画質", "미리 보기 화질", "預覽畫質")
+    val matchPlayGroup = matchPlayQuality || matchResumePlayback || matchReplacePlayerWindow || matchHwDec || matchClipAuto || matchExitConfirm ||
+        matchPosterAutoPreview || matchPosterPreviewQuality
 
     if (matchFilesGroup || matchPlayGroup) {
         SettingsSectionBlock(
@@ -268,6 +299,34 @@ internal fun BrowseSettingsSection(
                             title = tr("播放画质", "Playback quality", "再生画質", "재생 화질", "播放畫質"),
                             supporting = playbackQualitySummary(playbackMaxHeight),
                             onClick = { showPlaybackQuality = true },
+                            trailingIcon = null,
+                        )
+                    }
+                    if (matchPosterAutoPreview) {
+                        SettingsSwitchRow(
+                            icon = Icons.Outlined.Movie,
+                            title = tr("详情页自动预览", "Detail page auto preview", "詳細ページの自動プレビュー", "상세 페이지 자동 미리 보기", "詳情頁自動預覽"),
+                            supporting = tr(
+                                "进入作品详情时静音播放一小段画面；关掉可省流量",
+                                "Play a muted preview clip at the top of a title's detail page; turn off to save data",
+                                "作品詳細を開くと上部でミュートのプレビューを再生します。オフにすると通信量を節約できます",
+                                "작품 상세를 열면 상단에서 음소거 미리 보기를 재생합니다. 끄면 데이터를 절약합니다",
+                                "進入作品詳情時靜音播放一小段畫面；關閉可節省流量",
+                            ),
+                            checked = isPosterAutoPreviewEnabled,
+                            onCheckedChange = { scope.launch { sessionManager.setPosterAutoPreviewEnabled(it) } },
+                        )
+                    }
+                    if (matchPosterPreviewQuality) {
+                        SettingsNavigationRow(
+                            icon = Icons.Outlined.HighQuality,
+                            title = tr("预览清晰度", "Preview quality", "プレビュー画質", "미리 보기 화질", "預覽畫質"),
+                            supporting = if (isPosterPreviewMaxHeight == 0) {
+                                tr("自动（原画）", "Auto (original)", "自動（オリジナル）", "자동 (원본)", "自動（原畫）")
+                            } else {
+                                "${isPosterPreviewMaxHeight}P"
+                            },
+                            onClick = { showPreviewQuality = true },
                             trailingIcon = null,
                         )
                     }
