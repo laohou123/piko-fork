@@ -13,4 +13,13 @@ interface KeyframeImageFiles {
 
     /** 本机是否已有这张图。命中就不必再下载，也不会重复上传。 */
     suspend fun contains(mediaKey: String, markId: String): Boolean
+
+    /**
+     * 这份图片内容是否可用。旧版本在画面没出来时误存/误传过全黑截图，
+     * 各端按自己的图片解码能力检查；默认都算可用（测试与没有解码能力的端）。
+     */
+    suspend fun isUsable(bytes: ByteArray): Boolean = true
+
+    /** 删掉本机这张图（发现是黑图时丢弃，等重新获取）。默认什么都不做。 */
+    suspend fun delete(mediaKey: String, markId: String) {}
 }

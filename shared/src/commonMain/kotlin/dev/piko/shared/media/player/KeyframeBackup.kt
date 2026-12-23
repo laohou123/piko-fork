@@ -334,8 +334,12 @@ class KeyframeBackup(
      */
     suspend fun fetchImage(mediaKey: String, gcid: String?, markId: String): CloudImageFetchResult {
         val store = imageFiles() ?: return CloudImageFetchResult.FAILED
-        if (runCatching { store.contains(mediaKey, markId) }.getOrDefault(false)) {
-            return CloudImageFetchResult.DOWNLOADED
+        val local = runCatching { if (store.contains(mediaKey, markId)) store.read(mediaKey, markId) else null }.getOrNull()
+        if (local != null) {
+            if (store.isUsable(local)) return CloudImageFetchResult.DOWNLOADED
+            // 本机存的是旧版本留下的黑屏图：丢掉，当作本机没图继续往下要
+            runCatching { store.delete(mediaKey, markId) }
+            PikoLog.d(TAG, "本机缩略图疑似黑屏，已丢弃 mark=$markId")
         }
         val api = io() ?: return CloudImageFetchResult.FAILED
         return imageMutex.withLock {
@@ -352,6 +356,12 @@ class KeyframeBackup(
             }
             if (id == null) return@withLock CloudImageFetchResult.ABSENT
             val bytes = runCatching { api.read(id) }.getOrNull() ?: return@withLock CloudImageFetchResult.FAILED
+            if (!store.isUsable(bytes)) {
+                // 云端存的是黑屏废图：不下载，顺手删掉并移出清单，重截成功后才能传新的上去
+                PikoLog.w(TAG, "云端缩略图疑似黑屏，删除后等待重截 mark=$markId")
+                deleteBadThumb(api, id)
+                return@withLock CloudImageFetchResult.ABSENT
+            }
             val ok = runCatching { store.write(mediaKey, markId, bytes) }.isSuccess
             if (!ok) return@withLock CloudImageFetchResult.FAILED
             PikoLog.d(TAG, "标记截图按需补下 mark=$markId")
@@ -388,6 +398,12 @@ class KeyframeBackup(
                 }
                 if (id == null) continue
                 val bytes = runCatching { api.read(id) }.getOrNull() ?: continue
+                if (!store.isUsable(bytes)) {
+                    // 云端是黑屏废图，不往本机写，并删掉它让之后的补传能覆盖
+                    PikoLog.w(TAG, "云端缩略图疑似黑屏，跳过下载 mark=${mark.id}")
+                    deleteBadThumb(api, id)
+                    continue
+                }
                 runCatching { store.write(mediaKey, mark.id, bytes) }
                     .onSuccess { written++ }
                     .onFailure { PikoLog.w(TAG, "标记截图写入失败 mark=${mark.id}", it) }
@@ -415,6 +431,16 @@ class KeyframeBackup(
         files.forEach { thumbs[it.name] = it.fileId }
         thumbsLoaded = true
         return true
+    }
+
+    /** 删掉云端一张黑屏废图；成功才从清单里去掉，失败则留待下次再试。 */
+    private suspend fun deleteBadThumb(api: KeyframeBackupIo, fileId: String) {
+        runCatching { api.delete(listOf(fileId)) }
+            .onSuccess {
+                thumbs.entries.removeAll { it.value == fileId }
+                PikoLog.d(TAG, "已删除云端黑屏缩略图 fileId=$fileId")
+            }
+            .onFailure { PikoLog.w(TAG, "删除云端黑屏缩略图失败 fileId=$fileId", it) }
     }
 
     private suspend fun folder(api: KeyframeBackupIo): String? {

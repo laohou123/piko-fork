@@ -63,6 +63,13 @@ class KeyframeBackupTest {
         }
 
         override suspend fun contains(mediaKey: String, markId: String): Boolean = key(mediaKey, markId) in files
+
+        /** 测试约定：首字节为 0 的视为黑屏废图。 */
+        override suspend fun isUsable(bytes: ByteArray): Boolean = bytes.isNotEmpty() && bytes[0] != 0.toByte()
+
+        override suspend fun delete(mediaKey: String, markId: String) {
+            files.remove(key(mediaKey, markId))
+        }
     }
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -193,6 +200,69 @@ class KeyframeBackupTest {
                 backup.fetchImage("VP8fileId", null, "6000-6"),
             )
             assertContentEquals(byteArrayOf(7, 8, 9), images.read("VP8fileId", "6000-6"))
+        } finally {
+            scope.cancel()
+        }
+    }
+    @Test
+    fun `fetchImage rejects a blank cloud thumbnail, deletes it and reports absent`() = runBlocking {
+        val io = FakeBackupIo()
+        val root = io.addFolder(null, ".piko-marks")
+        val thumbs = io.addFolder(root, "thumbs")
+        io.addFile(thumbs, "t-VP8fileId-7000-7.jpg", byteArrayOf(0, 0, 0))
+
+        val images = InMemoryImageFiles()
+        val scope = CoroutineScope(SupervisorJob())
+        try {
+            val backup = KeyframeBackup(io = { io }, scope = scope, imageFiles = { images })
+            assertEquals(
+                CloudImageFetchResult.ABSENT,
+                backup.fetchImage("VP8fileId", null, "7000-7"),
+                "a blank cloud thumbnail must be treated as missing so the player can recapture",
+            )
+            assertTrue(!images.contains("VP8fileId", "7000-7"), "blank cloud thumbnail must not be written locally")
+            assertTrue("t-VP8fileId-7000-7.jpg" !in io.fileNames(thumbs), "blank cloud thumbnail should be removed from the cloud")
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `fetchImage discards a blank local thumbnail and fetches the good cloud copy`() = runBlocking {
+        val io = FakeBackupIo()
+        val root = io.addFolder(null, ".piko-marks")
+        val thumbs = io.addFolder(root, "thumbs")
+        io.addFile(thumbs, "t-VP8fileId-8000-8.jpg", byteArrayOf(4, 5, 6))
+
+        val images = InMemoryImageFiles()
+        images.write("VP8fileId", "8000-8", byteArrayOf(0, 0, 0))
+        val scope = CoroutineScope(SupervisorJob())
+        try {
+            val backup = KeyframeBackup(io = { io }, scope = scope, imageFiles = { images })
+            assertEquals(
+                CloudImageFetchResult.DOWNLOADED,
+                backup.fetchImage("VP8fileId", null, "8000-8"),
+            )
+            assertContentEquals(byteArrayOf(4, 5, 6), images.read("VP8fileId", "8000-8"))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `fetchImage drops a blank local thumbnail and reports absent when the cloud has none`() = runBlocking {
+        val io = FakeBackupIo()
+        io.addFolder(null, ".piko-marks")
+        val images = InMemoryImageFiles()
+        images.write("VP8fileId", "9000-9", byteArrayOf(0, 0, 0))
+        val scope = CoroutineScope(SupervisorJob())
+        try {
+            val backup = KeyframeBackup(io = { io }, scope = scope, imageFiles = { images })
+            assertEquals(
+                CloudImageFetchResult.ABSENT,
+                backup.fetchImage("VP8fileId", null, "9000-9"),
+            )
+            assertTrue(!images.contains("VP8fileId", "9000-9"), "blank local thumbnail must be discarded")
         } finally {
             scope.cancel()
         }

@@ -66,4 +66,15 @@ internal class AndroidKeyframeImageFiles(private val filesDir: File) : KeyframeI
         KeyframeImagePaths.file(filesDir, mediaKey, markId).isFile ||
             KeyframeImagePaths.findByMarkId(filesDir, markId) != null
     }
+
+    override suspend fun isUsable(bytes: ByteArray): Boolean = withContext(Dispatchers.IO) {
+        !KeyframeImageQuality.looksBlank(bytes)
+    }
+
+    override suspend fun delete(mediaKey: String, markId: String) {
+        withContext(Dispatchers.IO) {
+            runCatching { KeyframeImagePaths.file(filesDir, mediaKey, markId).delete() }
+            runCatching { KeyframeImagePaths.findByMarkId(filesDir, markId)?.delete() }
+        }
+    }
 }

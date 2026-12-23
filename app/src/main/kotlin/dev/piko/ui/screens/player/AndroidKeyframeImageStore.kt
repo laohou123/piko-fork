@@ -33,7 +33,7 @@ internal class AndroidKeyframeImageStore(
         val view = surfaceView() ?: return null
         val frame = withContext(Dispatchers.Main.immediate) { copyFrame(view) } ?: return null
         val scaled = scaleDown(frame)
-        if (looksBlank(scaled)) {
+        if (KeyframeImageQuality.looksBlank(scaled)) {
             // 刚 seek/刚起播时 SurfaceView 还没画出新帧，PixelCopy 会拿到纯黑画面：
             // 不能把黑图存下来当作截图，返回 null 让调用方等画面到位后重试
             scaled.recycle()
@@ -56,9 +56,17 @@ internal class AndroidKeyframeImageStore(
         // 文件名就是标记 id，所以主路径找不到时按 id 兜底扫一遍（最多百来个目录，只发生一次）。
         val file = fileFor(mediaKey, markId).takeIf { it.isFile } ?: KeyframeImagePaths.findByMarkId(filesDir, markId)
         if (file == null) return@withContext null
-        runCatching { BitmapFactory.decodeFile(file.path)?.asImageBitmap() }
+        val bitmap = runCatching { BitmapFactory.decodeFile(file.path) }
             .onFailure { PikoLog.w(TAG, "关键帧截图读取失败 mark=$markId", it) }
-            .getOrNull()
+            .getOrNull() ?: return@withContext null
+        // 旧版本（1.8.3/1.8.4）在画面没出来时抓过全黑图：当没图处理，界面走占位/雪碧图，
+        // 点击后重新向云端核对或重截一张，不让黑图冒充有效缩略图
+        if (KeyframeImageQuality.looksBlank(bitmap)) {
+            bitmap.recycle()
+            PikoLog.d(TAG, "忽略黑屏缩略图 mark=$markId")
+            return@withContext null
+        }
+        bitmap.asImageBitmap()
     }
 
     override fun delete(mediaKey: String, markId: String) {
@@ -102,29 +110,6 @@ internal class AndroidKeyframeImageStore(
             bitmap.recycle()
             if (cont.isActive) cont.resume(null)
         }
-    }
-
-    /** 采样检查是否几乎全黑：黑屏帧没有保存价值，存了反而让两边都以为已经有图了。 */
-    private fun looksBlank(bitmap: Bitmap): Boolean {
-        val stepX = maxOf(1, bitmap.width / 32)
-        val stepY = maxOf(1, bitmap.height / 18)
-        var total = 0
-        var lit = 0
-        var y = 0
-        while (y < bitmap.height) {
-            var x = 0
-            while (x < bitmap.width) {
-                val color = bitmap.getPixel(x, y)
-                val r = (color shr 16) and 0xFF
-                val g = (color shr 8) and 0xFF
-                val b = color and 0xFF
-                total++
-                if (maxOf(r, g, b) > 24) lit++
-                x += stepX
-            }
-            y += stepY
-        }
-        return total == 0 || lit * 100 < total
     }
 
     private fun scaleDown(source: Bitmap): Bitmap {
