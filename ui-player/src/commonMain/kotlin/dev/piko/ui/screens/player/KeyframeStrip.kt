@@ -165,7 +165,8 @@ private fun KeyframeRow(
     ) {
         value = imageStore?.let { store -> runCatching { store.load(mediaKey, mark.id) }.getOrNull() }
     }
-    val image by produceState<ImageBitmap?>(
+    // 本机有图就用本机的，没有才退回雪碧图；两个分开算，判断「有没有图」时不受雪碧图影响
+    val fallback by produceState<ImageBitmap?>(
         initialValue = null,
         mark.id,
         mark.positionMillis,
@@ -174,6 +175,7 @@ private fun KeyframeRow(
     ) {
         value = if (stored == null) runCatching { latestFrameAt(mark.positionMillis) }.getOrNull() else null
     }
+    val image: ImageBitmap? = stored ?: fallback
 
     Row(
         modifier = Modifier
