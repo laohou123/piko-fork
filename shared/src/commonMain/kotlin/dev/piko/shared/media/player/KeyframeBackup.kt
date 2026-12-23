@@ -14,6 +14,18 @@ import kotlinx.serialization.json.Json
 /** 网盘上的一个文件（只要备份用得上的两个字段）。 */
 data class KeyframeCloudFile(val fileId: String, val name: String)
 
+/** 按需向云端补一张标记缩略图的结果。 */
+enum class CloudImageFetchResult {
+    /** 云端有这张图，已经落到本机（或本机本来就有）。 */
+    DOWNLOADED,
+
+    /** 云端清单查询成功，确实没有这张图：可以放心重新截一帧。 */
+    ABSENT,
+
+    /** 未登录、断网、列目录/读取失败等，无法确定云端有没有：不要据此重截。 */
+    FAILED,
+}
+
 /**
  * 关键帧备份对网盘的全部要求。实现放在 app/shared 的仓库适配里，测试塞内存版。
  */
@@ -92,14 +104,21 @@ class KeyframeBackup(
     private val pullsInFlight = mutableSetOf<String>()
     private val pushJobs = mutableMapOf<String, Job>()
 
-    /** 打点、删点后调用：合并短时间内的连续改动，延后一点再传。 */
+    /** 打点、删点后调用：合并短时间内的连续改动，延后一点再传；失败时隔一会儿自动重试几次。 */
     fun schedulePush(mediaKey: String, gcid: String?, marks: List<KeyframeMark>) {
         if (mediaKey.isBlank()) return
         pushJobs.remove(mediaKey)?.cancel()
         pushJobs[mediaKey] = scope.launch {
             delay(PUSH_DEBOUNCE_MILLIS)
-            runCatching { pushNow(mediaKey, gcid, marks) }
-                .onFailure { PikoLog.w(TAG, "标记备份上传失败 key=$mediaKey", it) }
+            var attempt = 0
+            while (true) {
+                val ok = runCatching { pushNow(mediaKey, gcid, marks) }
+                    .onFailure { PikoLog.w(TAG, "标记备份上传失败 key=$mediaKey", it) }
+                    .getOrDefault(false)
+                if (ok || attempt >= PUSH_RETRY_LIMIT) break
+                attempt++
+                delay(PUSH_RETRY_DELAY_MILLIS * attempt)
+            }
         }
     }
 
@@ -140,8 +159,12 @@ class KeyframeBackup(
             mutex.withLock { uploaded.putIfAbsent(mediaKey, REMOTE_MARK) }
             val merged = mergeKeyframeMarks(listOf(local, remote), KeyframeMarkStore.MERGE_WINDOW_MILLIS)
             // 换机后时间点回来了但图还在云上：这一步把本机缺的图补下来
-            runCatching { downloadImages(api, mediaKey, merged) }
+            runCatching { downloadImages(api, mediaKey, gcid, merged) }
                 .onFailure { PikoLog.w(TAG, "标记截图下载失败 key=$mediaKey", it) }
+            // 反过来，本机有图而云端缺的（旧版本只传了时间点、旧目录里的图没传上去、上次上传失败）补传一次，
+            // 否则别的设备/重装后永远只有占位
+            runCatching { uploadImages(api, mediaKey, gcid, merged) }
+                .onFailure { PikoLog.w(TAG, "标记截图补传失败 key=$mediaKey", it) }
             return merged
         } finally {
             mutex.withLock { pullsInFlight -= mediaKey }
@@ -196,8 +219,10 @@ class KeyframeBackup(
         pulledAt.clear()
     }
 
-    private suspend fun pushNow(mediaKey: String, gcid: String?, marks: List<KeyframeMark>) {
-        val api = io() ?: return
+    /** 返回 true 表示 json 与所有该传的缩略图都处理完了；false 时调用方会安排重试。 */
+    private suspend fun pushNow(mediaKey: String, gcid: String?, marks: List<KeyframeMark>): Boolean {
+        // 未登录/没网时拿不到 io，不算这一轮失败，也不必重试
+        val api = io() ?: return true
         val payload = KeyframeBackupFile(
             fileId = mediaKey,
             gcid = gcid,
@@ -206,7 +231,7 @@ class KeyframeBackup(
         )
         val bytes = json.encodeToString(payload).encodeToByteArray()
         val fingerprint = "${bytes.size}:${bytes.contentHashCode()}"
-        val dir = folder(api) ?: return
+        val dir = folder(api) ?: return false
         if (uploaded[mediaKey] != fingerprint) {
             val name = fileName(mediaKey)
             val existing = runCatching { api.list(dir) }.getOrDefault(emptyList()).filter { it.name == name }
@@ -223,28 +248,49 @@ class KeyframeBackup(
             }
         }
         // json 传完再传图：时间点是主数据，图丢了还能重抓，时间点丢了就真丢了
-        uploadImages(api, mediaKey, marks)
+        return uploadImages(api, mediaKey, gcid, marks)
     }
 
-    /** 把本机有、云端没有的缩略图传上去。删标记时的清理走 [scheduleImageDelete]。 */
-    private suspend fun uploadImages(api: KeyframeBackupIo, mediaKey: String, marks: List<KeyframeMark>) {
-        val store = imageFiles() ?: return
+    /**
+     * 把本机有、云端没有的缩略图传上去。删标记时的清理走 [scheduleImageDelete]。
+     *
+     * 云端旧版本按 gcid 命名传过同一张时认它、不重复传；返回 false 表示有该传没传完的
+     * （列目录/建目录/上传失败），调用方可以稍后重试。
+     */
+    private suspend fun uploadImages(api: KeyframeBackupIo, mediaKey: String, gcid: String?, marks: List<KeyframeMark>): Boolean {
+        val store = imageFiles() ?: return true
         val wanted = marks.filter { it.hasImage }
+        if (wanted.isEmpty()) return true
+        var allOk = true
         imageMutex.withLock {
-            val dir = thumbsFolder(api) ?: return
-            ensureThumbIndex(api, dir)
+            val dir = thumbsFolder(api)
+            if (dir == null) {
+                allOk = false
+                return@withLock
+            }
+            if (!ensureThumbIndex(api, dir)) {
+                // 拿不到云端缩略图清单就不知道哪些已经有了，别乱传；留待下次重试
+                allOk = false
+                return@withLock
+            }
+            val alias = gcid?.takeIf { it.isNotBlank() && it != mediaKey }
             for (mark in wanted) {
                 val name = thumbName(mediaKey, mark.id)
                 if (name in thumbs) continue
-                val bytes = runCatching { store.read(mediaKey, mark.id) }.getOrNull() ?: continue
+                if (alias != null && thumbName(alias, mark.id) in thumbs) continue
+                val bytes = runCatching { store.read(mediaKey, mark.id) }.getOrNull()
+                    ?: alias?.let { runCatching { store.read(it, mark.id) }.getOrNull() }
+                    ?: continue
                 val newId = runCatching { api.upload(dir, name, bytes) }.getOrElse {
                     PikoLog.w(TAG, "标记截图上传失败 mark=${mark.id}", it)
+                    allOk = false
                     continue
                 }
                 thumbs[name] = newId
                 PikoLog.d(TAG, "标记截图已上传 mark=${mark.id} ${bytes.size}B")
             }
         }
+        return allOk
     }
 
     /**
@@ -278,18 +324,69 @@ class KeyframeBackup(
         }
     }
 
-    /** 本机缺的图从云端补下来。 */
-    private suspend fun downloadImages(api: KeyframeBackupIo, mediaKey: String, marks: List<KeyframeMark>) {
+    /**
+     * 本机缺这张缩略图时向云端要：
+     * - 云端有就下回来写进本机（界面跟着刷新），返回 [CloudImageFetchResult.DOWNLOADED]；
+     * - 清单查询成功但确实没有这张图，返回 [CloudImageFetchResult.ABSENT]；
+     * - 未登录、断网、列目录或读取失败，返回 [CloudImageFetchResult.FAILED]。
+     *
+     * 只有 ABSENT 才能作为「重新截一帧」的依据，网络问题绝不能当成云端没图。
+     */
+    suspend fun fetchImage(mediaKey: String, gcid: String?, markId: String): CloudImageFetchResult {
+        val store = imageFiles() ?: return CloudImageFetchResult.FAILED
+        if (runCatching { store.contains(mediaKey, markId) }.getOrDefault(false)) {
+            return CloudImageFetchResult.DOWNLOADED
+        }
+        val api = io() ?: return CloudImageFetchResult.FAILED
+        return imageMutex.withLock {
+            val dir = thumbsFolder(api) ?: return@withLock CloudImageFetchResult.FAILED
+            if (!ensureThumbIndex(api, dir)) return@withLock CloudImageFetchResult.FAILED
+            val alias = gcid?.takeIf { it.isNotBlank() && it != mediaKey }
+            fun findId(): String? =
+                thumbs[thumbName(mediaKey, markId)] ?: alias?.let { thumbs[thumbName(it, markId)] }
+            var id = findId()
+            if (id == null) {
+                // 内存里的清单可能是早先列的，别的设备之后才传上来：重新列一次再下结论
+                if (!refreshThumbIndex(api, dir)) return@withLock CloudImageFetchResult.FAILED
+                id = findId()
+            }
+            if (id == null) return@withLock CloudImageFetchResult.ABSENT
+            val bytes = runCatching { api.read(id) }.getOrNull() ?: return@withLock CloudImageFetchResult.FAILED
+            val ok = runCatching { store.write(mediaKey, markId, bytes) }.isSuccess
+            if (!ok) return@withLock CloudImageFetchResult.FAILED
+            PikoLog.d(TAG, "标记截图按需补下 mark=$markId")
+            onImagesChanged()
+            CloudImageFetchResult.DOWNLOADED
+        }
+    }
+
+    /**
+     * 本机缺的图从云端补下来。
+     *
+     * 旧版本（1.7.6/1.7.7）按 gcid 命名上传过缩略图，主键换成 fileId 后文件名前缀也变了：
+     * 当前前缀找不到时再按 [gcid] 的老名字找一次，下回来写进当前主键路径。
+     */
+    private suspend fun downloadImages(api: KeyframeBackupIo, mediaKey: String, gcid: String?, marks: List<KeyframeMark>) {
         val store = imageFiles() ?: return
         val wanted = marks.filter { it.hasImage }
         if (wanted.isEmpty()) return
         var written = 0
         imageMutex.withLock {
             val dir = thumbsFolder(api) ?: return
-            ensureThumbIndex(api, dir)
+            if (!ensureThumbIndex(api, dir)) return
+            val alias = gcid?.takeIf { it.isNotBlank() && it != mediaKey }
+            fun findId(markId: String): String? =
+                thumbs[thumbName(mediaKey, markId)] ?: alias?.let { thumbs[thumbName(it, markId)] }
+            var refreshed = false
             for (mark in wanted) {
                 if (runCatching { store.contains(mediaKey, mark.id) }.getOrDefault(false)) continue
-                val id = thumbs[thumbName(mediaKey, mark.id)] ?: continue
+                var id = findId(mark.id)
+                if (id == null && !refreshed) {
+                    // 清单缓存可能落后于云端（别的设备刚传了图），强制刷新一次再找
+                    refreshed = true
+                    if (refreshThumbIndex(api, dir)) id = findId(mark.id)
+                }
+                if (id == null) continue
                 val bytes = runCatching { api.read(id) }.getOrNull() ?: continue
                 runCatching { store.write(mediaKey, mark.id, bytes) }
                     .onSuccess { written++ }
@@ -302,15 +399,22 @@ class KeyframeBackup(
         }
     }
 
-    /** 云端缩略图清单只列一次；之后上传去重、下载查找都走内存里的表。 */
-    private suspend fun ensureThumbIndex(api: KeyframeBackupIo, dir: String) {
-        if (thumbsLoaded) return
+    /** 云端缩略图清单只列一次；之后上传去重、下载查找都走内存里的表。列目录失败返回 false。 */
+    private suspend fun ensureThumbIndex(api: KeyframeBackupIo, dir: String): Boolean {
+        if (thumbsLoaded) return true
+        return refreshThumbIndex(api, dir)
+    }
+
+    /** 重新列一次云端缩略图目录并整体替换内存里的清单。列目录失败返回 false，保留旧表。 */
+    private suspend fun refreshThumbIndex(api: KeyframeBackupIo, dir: String): Boolean {
         val files = runCatching { api.list(dir) }.getOrElse {
             PikoLog.w(TAG, "标记截图列目录失败", it)
-            return
+            return false
         }
+        thumbs.clear()
         files.forEach { thumbs[it.name] = it.fileId }
         thumbsLoaded = true
+        return true
     }
 
     private suspend fun folder(api: KeyframeBackupIo): String? {
@@ -346,6 +450,9 @@ class KeyframeBackup(
         private const val TAG = "Keyframes"
         /** 打点、抓图、删点是连着来的，攒一下只传一次。 */
         const val PUSH_DEBOUNCE_MILLIS = 1_500L
+        /** 上传失败（断网、目录失效）后的重试次数与首次等待；逐次拉长，别对着坏网络猛打。 */
+        const val PUSH_RETRY_LIMIT = 3
+        const val PUSH_RETRY_DELAY_MILLIS = 20_000L
         /** 十分钟内不重复拉同一个媒体：切回详情页不会每次都发请求。 */
         const val PULL_TTL_MILLIS = 10 * 60_000L
         const val FOLDER_NAME = ".piko-marks"

@@ -56,6 +56,8 @@ data class PlayerKeyframeUi(
     val keyframeImageRevision: Int = 0,
     val onAddKeyframe: (() -> Unit)? = null,
     val onRemoveKeyframe: ((String) -> Unit)? = null,
+    /** 点了本机没有缩略图的标记：播放器跳到该时间点并重新截一帧补回去。为 null 时只做普通跳转。 */
+    val onRestoreImage: ((KeyframeMark) -> Unit)? = null,
 )
 
 /** AI 字幕 / AI 翻译字幕 / 网盘字幕删除。 */

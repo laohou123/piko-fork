@@ -149,6 +149,34 @@ class KeyframeMarkStore(
         }
     }
 
+    /**
+     * 本机暂时没有这张缩略图时先问云端要：云端有就补下来（界面会刷新），
+     * 清单确认没有才返回 ABSENT；网络/未登录等失败返回 FAILED，调用方不能据此重截。
+     */
+    suspend fun fetchImageFromCloud(mediaKey: String, markId: String): CloudImageFetchResult {
+        val gcid = aliasesOf[mediaKey]?.firstOrNull()
+        return backup?.fetchImage(mediaKey, gcid, markId) ?: CloudImageFetchResult.FAILED
+    }
+
+    /**
+     * 本机重新截到了这张图（旧标记丢了图，播放器跳到那一刻重抓）：
+     * 补上 hasImage 标志或原样推一次云端，让云端也补传这张图，并让界面重读缩略图。
+     */
+    suspend fun notifyImageRestored(mediaKey: String, markId: String) {
+        mutex.withLock {
+            val current = readLocked(mediaKey)
+            val target = current.firstOrNull { it.id == markId } ?: return@withLock
+            val next = if (target.hasImage) current else current.map { if (it.id == markId) it.copy(hasImage = true) else it }
+            if (target.hasImage) {
+                // hasImage 早就是 true（云端的标记有时间点、没图），只推一次让备份把新图传上去
+                backup?.schedulePush(mediaKey, aliasesOf[mediaKey]?.firstOrNull(), next)
+            } else {
+                writeLocked(mediaKey, next)
+            }
+            _imageRevision.value += 1
+        }
+    }
+
     private suspend fun readLocked(mediaKey: String): List<KeyframeMark> {
         if (mediaKey.isBlank()) return emptyList()
         if (mediaKey !in loaded) {

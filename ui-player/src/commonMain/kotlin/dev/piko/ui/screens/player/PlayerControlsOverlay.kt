@@ -497,6 +497,7 @@ fun MobilePlayerControls(
     val keyframeImageRevision = keyframeUi.keyframeImageRevision
     val onAddKeyframe = keyframeUi.onAddKeyframe
     val onRemoveKeyframe = keyframeUi.onRemoveKeyframe
+    val onRestoreKeyframeImage = keyframeUi.onRestoreImage
     val originalSubtitleHints = aiSubtitleUi.originalSubtitleHints
     val aiSubtitleState = aiSubtitleUi.aiSubtitleState
     val onToggleAiSubtitles = aiSubtitleUi.onToggleAiSubtitles
@@ -1112,6 +1113,13 @@ fun MobilePlayerControls(
                                 onSeek(target)
                             },
                             onRemove = { markId -> onRemoveKeyframe?.invoke(markId) },
+                            onMissingImageTap = onRestoreKeyframeImage?.let { restore ->
+                                { mark ->
+                                    keyframePanelOpen = false
+                                    ui.interacted()
+                                    restore(mark)
+                                }
+                            },
                             onAddCurrent = {
                                 onAddKeyframe?.invoke()
                                 ui.interacted()

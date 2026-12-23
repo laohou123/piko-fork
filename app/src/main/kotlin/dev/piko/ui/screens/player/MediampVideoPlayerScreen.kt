@@ -36,8 +36,12 @@ import dev.piko.shared.naming.av.matchAvFile
 import dev.piko.ui.LocalPikoServices
 import dev.piko.ui.platform.LocalPikoPlatform
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -76,12 +80,51 @@ import coil3.compose.AsyncImage
 import dev.piko.PikoApplication
 import dev.piko.download.DownloadStatus
 import dev.piko.platform.isAndroidLocalPathPresent
+import dev.piko.shared.media.player.CloudImageFetchResult
+import dev.piko.shared.media.player.KeyframeMark
 import dev.piko.shared.media.player.PlayerScreenState
 import dev.piko.shared.media.player.SubtitleStylePrefs
 import io.github.nihildigit.pikpak.FileStat
 import java.io.File
 import androidx.compose.runtime.collectAsState
 import dev.piko.ui.format.formatDurationMillis
+
+/** 确认云端到底有没有缩略图的最长等待；超时按「无法确认」处理，绝不据此重截。 */
+private const val CLOUD_IMAGE_CHECK_TIMEOUT_MILLIS = 10_000L
+
+/**
+ * 等目标位置真正出画：位置已跳到附近、不在准备/缓冲/定位中，并且已经开始出帧。
+ * 超时返回 false，宁可这次不截，也不要截到旧帧或黑屏。
+ */
+private suspend fun awaitKeyframeFrameReady(
+    state: PlayerScreenState,
+    targetMillis: Long,
+    timeoutMillis: Long = 15_000L,
+): Boolean = withTimeoutOrNull(timeoutMillis) {
+    snapshotFlow { Triple(state.positionMillis, state.isLoading, state.isFirstFrameReady) }
+        .first { (position, loading, firstFrame) ->
+            abs(position - targetMillis) <= 2_000L && !loading && firstFrame
+        }
+    true
+} != null
+
+/**
+ * 抓到一张非黑屏截图为止（最多 [attempts] 次，每次间隔 [intervalMillis]）。
+ * 平台截图实现会把疑似黑屏的帧判为失败返回 null，所以这里看到 null 就稍等再试。
+ */
+private suspend fun captureKeyframeWithRetry(
+    store: KeyframeImageStore,
+    mediaKey: String,
+    mark: KeyframeMark,
+    attempts: Int = 8,
+    intervalMillis: Long = 300L,
+): Boolean {
+    repeat(attempts) { attempt ->
+        if (attempt > 0) delay(intervalMillis)
+        if (store.capture(mediaKey, mark.id, mark.positionMillis) != null) return true
+    }
+    return false
+}
 
 /**
  * Android 播放器。取流策略、续播与重连在共用的 [PlayerScreenState]，播放后端是 libmpv，
@@ -598,6 +641,26 @@ fun MediampVideoPlayerScreen(
     LaunchedEffect(keyframeMediaKey, keyframeAliases) {
         keyframeMediaKey?.let { services.keyframeMarks.ensureLoaded(it, keyframeAliases) }
     }
+    // 从详情页点了没有缩略图的旧标记跳进来：只有云端口清单确认没有这张图时才重截一帧补回云端。
+    // 网络不好、未登录等无法确认的情况一律不截，避免误覆盖云端已有的图；抓到的画面若是黑屏也不保存。
+    LaunchedEffect(keyframeMediaKey, keyframeMarks, initialStartMillis, keyframeImageStore) {
+        val mediaKey = keyframeMediaKey ?: return@LaunchedEffect
+        val start = initialStartMillis ?: return@LaunchedEffect
+        val mark = keyframeMarks.firstOrNull { abs(it.positionMillis - start) <= 1_500L } ?: return@LaunchedEffect
+        if (keyframeImageStore.load(mediaKey, mark.id) != null) return@LaunchedEffect
+        val cloud = withTimeoutOrNull(CLOUD_IMAGE_CHECK_TIMEOUT_MILLIS) {
+            services.keyframeMarks.fetchImageFromCloud(mediaKey, mark.id)
+        } ?: CloudImageFetchResult.FAILED
+        if (cloud != CloudImageFetchResult.ABSENT) return@LaunchedEffect
+        // 等云端检查期间画面可能已经播离标记点：必要时回到标记位置再截
+        if (abs(state.positionMillis - mark.positionMillis) > 2_000L) {
+            state.seekTo(mark.positionMillis)
+        }
+        if (!awaitKeyframeFrameReady(state, mark.positionMillis)) return@LaunchedEffect
+        if (captureKeyframeWithRetry(keyframeImageStore, mediaKey, mark)) {
+            services.keyframeMarks.notifyImageRestored(mediaKey, mark.id)
+        }
+    }
 
     // 「随机关键帧」连播：上下划直接换段（信息流那种手感），实际播满五分钟也自动换。
     // 划与计时是两条路：划走之后这一部会被整页重建，计时自然重来。
@@ -841,6 +904,31 @@ fun MediampVideoPlayerScreen(
                                 scope.launch {
                                     services.keyframeMarks.remove(mediaKey, markId)
                                     keyframeImageStore.delete(mediaKey, markId)
+                                }
+                            }
+                        },
+                        // 旧标记的缩略图丢了（卸载重装、旧版本没传图）：点它跳过去，先问云端要图；
+                        // 只有云端清单确认没有这张图、且画面确实已出帧时才重截，黑屏/未加载不保存
+                        onRestoreImage = keyframeMediaKey?.let { mediaKey ->
+                            { mark ->
+                                scope.launch {
+                                    state.seekTo(mark.positionMillis)
+                                    // 一边等画面到位，一边问云端有没有这张图：有就补下来，别重截
+                                    val cloudImage = async {
+                                        withTimeoutOrNull(CLOUD_IMAGE_CHECK_TIMEOUT_MILLIS) {
+                                            services.keyframeMarks.fetchImageFromCloud(mediaKey, mark.id)
+                                        } ?: CloudImageFetchResult.FAILED
+                                    }
+                                    val cloud = cloudImage.await()
+                                    if (cloud != CloudImageFetchResult.ABSENT) return@launch
+                                    // 等云端结果的几秒里画面可能已播走，回到标记点再等画面就绪
+                                    if (abs(state.positionMillis - mark.positionMillis) > 2_000L) {
+                                        state.seekTo(mark.positionMillis)
+                                    }
+                                    if (!awaitKeyframeFrameReady(state, mark.positionMillis)) return@launch
+                                    if (captureKeyframeWithRetry(keyframeImageStore, mediaKey, mark)) {
+                                        services.keyframeMarks.notifyImageRestored(mediaKey, mark.id)
+                                    }
                                 }
                             }
                         },

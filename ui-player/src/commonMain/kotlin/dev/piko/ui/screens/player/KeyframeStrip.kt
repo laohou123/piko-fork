@@ -69,6 +69,8 @@ internal fun KeyframeStrip(
     onAddCurrent: () -> Unit,
     modifier: Modifier = Modifier,
     maxHeight: Dp = 320.dp,
+    /** 本机没有这张缩略图时点这条：播放器跳到该时间点并重新截一帧（为 null 时只做普通跳转）。 */
+    onMissingImageTap: ((KeyframeMark) -> Unit)? = null,
 ) {
     Surface(
         modifier = modifier.width(216.dp).heightIn(max = maxHeight),
@@ -128,6 +130,7 @@ internal fun KeyframeStrip(
                             highlighted = abs(mark.positionMillis - currentPositionMillis) <= HIGHLIGHT_WINDOW_MILLIS,
                             onSeek = onSeek,
                             onRemove = onRemove,
+                            onMissingImageTap = onMissingImageTap,
                         )
                     }
                 }
@@ -147,20 +150,29 @@ private fun KeyframeRow(
     highlighted: Boolean,
     onSeek: (Long) -> Unit,
     onRemove: (String) -> Unit,
+    onMissingImageTap: ((KeyframeMark) -> Unit)?,
 ) {
     // frameAt 每次重组都是新引用，放进 produceState 的键会把图反复重算，所以只留最新值
     val latestFrameAt by rememberUpdatedState(frameAt)
-    val image by produceState<ImageBitmap?>(
+    // 本机存的图单独记一份：判断「这张图没了」要的是它，雪碧图兜底不能算数
+    val stored by produceState<ImageBitmap?>(
         initialValue = null,
         mark.id,
         mark.hasImage,
-        frameRevision,
         imageRevision,
         mediaKey,
         imageStore,
     ) {
-        val stored = imageStore?.let { store -> runCatching { store.load(mediaKey, mark.id) }.getOrNull() }
-        value = stored ?: runCatching { latestFrameAt(mark.positionMillis) }.getOrNull()
+        value = imageStore?.let { store -> runCatching { store.load(mediaKey, mark.id) }.getOrNull() }
+    }
+    val image by produceState<ImageBitmap?>(
+        initialValue = null,
+        mark.id,
+        mark.positionMillis,
+        frameRevision,
+        stored,
+    ) {
+        value = if (stored == null) runCatching { latestFrameAt(mark.positionMillis) }.getOrNull() else null
     }
 
     Row(
@@ -171,7 +183,9 @@ private fun KeyframeRow(
             .background(
                 if (highlighted) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else Color.Transparent,
             )
-            .clickable { onSeek(mark.positionMillis) }
+            .clickable {
+                if (stored == null && onMissingImageTap != null) onMissingImageTap(mark) else onSeek(mark.positionMillis)
+            }
             .padding(horizontal = 6.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),

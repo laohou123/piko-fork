@@ -33,6 +33,13 @@ internal class AndroidKeyframeImageStore(
         val view = surfaceView() ?: return null
         val frame = withContext(Dispatchers.Main.immediate) { copyFrame(view) } ?: return null
         val scaled = scaleDown(frame)
+        if (looksBlank(scaled)) {
+            // 刚 seek/刚起播时 SurfaceView 还没画出新帧，PixelCopy 会拿到纯黑画面：
+            // 不能把黑图存下来当作截图，返回 null 让调用方等画面到位后重试
+            scaled.recycle()
+            PikoLog.d(TAG, "关键帧截图疑似黑屏，放弃保存 mark=$markId")
+            return null
+        }
         return withContext(Dispatchers.IO) {
             runCatching {
                 val file = fileFor(mediaKey, markId).apply { parentFile?.mkdirs() }
@@ -47,7 +54,7 @@ internal class AndroidKeyframeImageStore(
     override suspend fun load(mediaKey: String, markId: String): ImageBitmap? = withContext(Dispatchers.IO) {
         // 标记的存储主键从 gcid 换成了 fileId，早期存下的图还在 gcid 目录里；
         // 文件名就是标记 id，所以主路径找不到时按 id 兜底扫一遍（最多百来个目录，只发生一次）。
-        val file = fileFor(mediaKey, markId).takeIf { it.isFile } ?: findByMarkId(markId)
+        val file = fileFor(mediaKey, markId).takeIf { it.isFile } ?: KeyframeImagePaths.findByMarkId(filesDir, markId)
         if (file == null) return@withContext null
         runCatching { BitmapFactory.decodeFile(file.path)?.asImageBitmap() }
             .onFailure { PikoLog.w(TAG, "关键帧截图读取失败 mark=$markId", it) }
@@ -57,16 +64,7 @@ internal class AndroidKeyframeImageStore(
     override fun delete(mediaKey: String, markId: String) {
         runCatching { fileFor(mediaKey, markId).delete() }
         // 老 key 目录里的同一张也一起清掉，免得换回旧版本时又冒出来
-        runCatching { findByMarkId(markId)?.delete() }
-    }
-
-    /** 在所有媒体目录里找这个标记的图。 */
-    private fun findByMarkId(markId: String): File? {
-        val name = "${KeyframeImagePaths.safeName(markId)}.jpg"
-        val root = File(filesDir, "keyframes")
-        return root.listFiles()?.asSequence()
-            ?.mapNotNull { dir -> File(dir, name).takeIf { it.isFile } }
-            ?.firstOrNull()
+        runCatching { KeyframeImagePaths.findByMarkId(filesDir, markId)?.delete() }
     }
 
     private suspend fun copyFrame(view: SurfaceView): Bitmap? = suspendCancellableCoroutine { cont ->
@@ -104,6 +102,29 @@ internal class AndroidKeyframeImageStore(
             bitmap.recycle()
             if (cont.isActive) cont.resume(null)
         }
+    }
+
+    /** 采样检查是否几乎全黑：黑屏帧没有保存价值，存了反而让两边都以为已经有图了。 */
+    private fun looksBlank(bitmap: Bitmap): Boolean {
+        val stepX = maxOf(1, bitmap.width / 32)
+        val stepY = maxOf(1, bitmap.height / 18)
+        var total = 0
+        var lit = 0
+        var y = 0
+        while (y < bitmap.height) {
+            var x = 0
+            while (x < bitmap.width) {
+                val color = bitmap.getPixel(x, y)
+                val r = (color shr 16) and 0xFF
+                val g = (color shr 8) and 0xFF
+                val b = color and 0xFF
+                total++
+                if (maxOf(r, g, b) > 24) lit++
+                x += stepX
+            }
+            y += stepY
+        }
+        return total == 0 || lit * 100 < total
     }
 
     private fun scaleDown(source: Bitmap): Bitmap {

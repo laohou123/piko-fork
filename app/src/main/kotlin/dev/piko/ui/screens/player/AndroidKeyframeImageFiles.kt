@@ -14,6 +14,19 @@ internal object KeyframeImagePaths {
     fun file(filesDir: File, mediaKey: String, markId: String): File =
         File(File(File(filesDir, "keyframes"), safeName(mediaKey)), "${safeName(markId)}.jpg")
 
+    /**
+     * 按标记 id 在所有媒体目录里兜底找图：旧版本（1.7.6/1.7.7）按 gcid 建目录存过缩略图，
+     * 主键换成 fileId 后主路径下找不到，但文件还在 keyframes 根目录的某个子目录里。
+     * 读图与上传备份都要认它，否则这些旧点的图永远传不上云端。
+     */
+    fun findByMarkId(filesDir: File, markId: String): File? {
+        val name = "${safeName(markId)}.jpg"
+        val root = File(filesDir, "keyframes")
+        return root.listFiles()?.asSequence()
+            ?.mapNotNull { dir -> File(dir, name).takeIf { it.isFile } }
+            ?.firstOrNull()
+    }
+
     /** 媒体标识和标记 id 都可能带斜杠、冒号，落到文件名前统一换掉；超长取哈希尾巴。 */
     fun safeName(raw: String): String {
         val cleaned = raw.map { if (it.isLetterOrDigit() || it == '-' || it == '_') it else '_' }.joinToString("")
@@ -29,8 +42,10 @@ internal object KeyframeImagePaths {
 internal class AndroidKeyframeImageFiles(private val filesDir: File) : KeyframeImageFiles {
 
     override suspend fun read(mediaKey: String, markId: String): ByteArray? = withContext(Dispatchers.IO) {
-        val file = KeyframeImagePaths.file(filesDir, mediaKey, markId)
-        if (!file.isFile) null else runCatching { file.readBytes() }.getOrNull()
+        val file = KeyframeImagePaths.file(filesDir, mediaKey, markId).takeIf { it.isFile }
+            ?: KeyframeImagePaths.findByMarkId(filesDir, markId)
+            ?: return@withContext null
+        runCatching { file.readBytes() }.getOrNull()
     }
 
     override suspend fun write(mediaKey: String, markId: String, bytes: ByteArray) {
@@ -48,6 +63,7 @@ internal class AndroidKeyframeImageFiles(private val filesDir: File) : KeyframeI
     }
 
     override suspend fun contains(mediaKey: String, markId: String): Boolean = withContext(Dispatchers.IO) {
-        KeyframeImagePaths.file(filesDir, mediaKey, markId).isFile
+        KeyframeImagePaths.file(filesDir, mediaKey, markId).isFile ||
+            KeyframeImagePaths.findByMarkId(filesDir, markId) != null
     }
 }
