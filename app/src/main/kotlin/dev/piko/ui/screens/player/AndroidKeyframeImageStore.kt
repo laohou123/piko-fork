@@ -27,11 +27,14 @@ import kotlinx.coroutines.withContext
 internal class AndroidKeyframeImageStore(
     private val filesDir: File,
     private val surfaceView: () -> SurfaceView?,
+    /** 优先用 mpv 自己输出当前帧；没有 mpv 时退回对 SurfaceView 做 PixelCopy。 */
+    private val mpvScreenshot: (suspend (File) -> Boolean)? = null,
 ) : KeyframeImageStore {
 
     override suspend fun capture(mediaKey: String, markId: String, positionMillis: Long): ImageBitmap? {
-        val view = surfaceView() ?: return null
-        val frame = withContext(Dispatchers.Main.immediate) { copyFrame(view) } ?: return null
+        // 优先向 mpv 要当前帧：SurfaceView 的 PixelCopy 在部分机型上会拿到全黑画面，
+        // 而且画面还没合成上屏时也拿不到新帧。mpv 给不出可用帧时再退回 PixelCopy。
+        val frame = captureFromMpv(markId) ?: captureFromSurface() ?: return null
         val scaled = scaleDown(frame)
         if (KeyframeImageQuality.looksBlank(scaled)) {
             // 刚 seek/刚起播时 SurfaceView 还没画出新帧，PixelCopy 会拿到纯黑画面：
@@ -49,6 +52,33 @@ internal class AndroidKeyframeImageStore(
                 PikoLog.w(TAG, "关键帧截图保存失败 mark=$markId", it)
             }.getOrNull()
         }
+    }
+
+    /** 让 mpv 把当前显示的帧写到临时文件再读回来；写不出、解不开或疑似黑屏都返回 null。 */
+    private suspend fun captureFromMpv(markId: String): Bitmap? {
+        val screenshot = mpvScreenshot ?: return null
+        val dir = File(filesDir, "keyframes").apply { mkdirs() }
+        val temp = File(dir, ".shot-${KeyframeImagePaths.safeName(markId)}-${System.nanoTime()}.jpg")
+        return try {
+            if (!screenshot(temp)) {
+                PikoLog.d(TAG, "mpv 关键帧截图未产出文件，退回 SurfaceView 拷贝 mark=$markId")
+                return null
+            }
+            val bitmap = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(temp.path) } ?: return null
+            if (KeyframeImageQuality.looksBlank(bitmap)) {
+                bitmap.recycle()
+                PikoLog.d(TAG, "mpv 关键帧截图疑似黑屏 mark=$markId")
+                return null
+            }
+            bitmap
+        } finally {
+            withContext(Dispatchers.IO) { temp.delete() }
+        }
+    }
+
+    private suspend fun captureFromSurface(): Bitmap? {
+        val view = surfaceView() ?: return null
+        return withContext(Dispatchers.Main.immediate) { copyFrame(view) }
     }
 
     override suspend fun load(mediaKey: String, markId: String): ImageBitmap? = withContext(Dispatchers.IO) {

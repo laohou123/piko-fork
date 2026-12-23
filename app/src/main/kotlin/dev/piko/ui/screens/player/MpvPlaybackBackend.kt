@@ -39,6 +39,8 @@ import dev.piko.shared.media.player.mpvSubtitleSelectCommand
 import dev.piko.shared.media.player.readMpvTracks
 import kotlin.math.ln
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -51,6 +53,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 
 /**
  * libmpv 的播放后端。
@@ -994,6 +998,32 @@ internal class MpvPlaybackBackend(
                 destroyCompleted.complete(Unit)
             }
         }
+    }
+
+    /**
+     * 用 mpv 自己把当前这一帧写成图片（只含画面，不带字幕与 OSD）。
+     *
+     * 直接对 SurfaceView 做 PixelCopy 在部分机型/合成方式下会拷到全黑图；从 mpv 输出的帧更可靠。
+     * 截图命令由 mpv 异步写盘，这里轮询等文件写完；[timeoutMillis] 内没写出来返回 false。
+     */
+    suspend fun screenshotToFile(path: String, timeoutMillis: Long = 1_500L): Boolean {
+        if (released || headless) return false
+        val file = File(path)
+        withContext(Dispatchers.IO) { file.delete() }
+        onMpv {
+            runCatching { mpv.command(arrayOf("screenshot-to-file", path, "video")) }
+                .onFailure { PikoLog.w("Player", "mpv 关键帧截图命令失败", it) }
+        }
+        val deadline = TimeSource.Monotonic.markNow() + timeoutMillis.milliseconds
+        var lastSize = -1L
+        while (TimeSource.Monotonic.markNow() < deadline) {
+            delay(40)
+            val size = withContext(Dispatchers.IO) { if (file.isFile) file.length() else 0L }
+            // 连续两次大小一致才认为写完，避免读到半张图
+            if (size > 0L && size == lastSize) return true
+            lastSize = size
+        }
+        return false
     }
 
     /** 直接读 mpv 属性。播放冒烟用它确认解码出的画面尺寸、音轨与当前 vo。 */

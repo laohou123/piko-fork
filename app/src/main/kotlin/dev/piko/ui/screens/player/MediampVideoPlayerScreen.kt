@@ -630,7 +630,11 @@ fun MediampVideoPlayerScreen(
         ).distinct()
     }
     val keyframeImageStore = remember(backend, context) {
-        AndroidKeyframeImageStore(context.filesDir) { backend.videoSurfaceView }
+        AndroidKeyframeImageStore(
+            filesDir = context.filesDir,
+            surfaceView = { backend.videoSurfaceView },
+            mpvScreenshot = { file -> backend.screenshotToFile(file.absolutePath) },
+        )
     }
     val keyframeMarksFlow = remember(keyframeMediaKey) {
         services.keyframeMarks.marks(keyframeMediaKey.orEmpty())

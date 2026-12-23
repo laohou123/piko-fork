@@ -188,7 +188,7 @@ class MainActivity : ComponentActivity() {
                 if (!isLocked) {
                     // 海报墙详情页要读播放器打的标记缩略图，这里提供只读存取器。
                     // 抓帧用的 SurfaceView 由播放器自己 remember 的那个实例负责，这里传 null 即可
-                    val keyframeImages = remember { AndroidKeyframeImageStore(app.filesDir) { null } }
+                    val keyframeImages = remember { AndroidKeyframeImageStore(app.filesDir, surfaceView = { null }) }
                     CompositionLocalProvider(LocalKeyframeImageStore provides keyframeImages) {
                         PikoApp(
                             onLanguageChanged = ::applyLanguage,
