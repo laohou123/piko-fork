@@ -100,6 +100,8 @@ internal class PlayerControlsUiState(
     var isSpeedPopupOpen by mutableStateOf(false)
     var isQualityPopupOpen by mutableStateOf(false)
     var isShortcutsOverlayOpen by mutableStateOf(false)
+    /** 关键帧标记面板是否展开；展开期间不自动隐藏控件，方便上下翻找标记。 */
+    var keyframePanelOpen by mutableStateOf(false)
     var isMouseIdle by mutableStateOf(false)
 
     // 纯数组计数：125–1000Hz 鼠标移动与频繁交互只写普通数组，零 Compose 重组、零协程取消风暴
@@ -638,7 +640,8 @@ internal class PlayerControlsUiState(
         errorMessage: String?,
         isHoveringControls: Boolean,
     ): Boolean = !isPlaying || isScrubbing || isDraggingVolume || openSheet != null ||
-        isSpeedPopupOpen || isQualityPopupOpen || isShortcutsOverlayOpen || errorMessage != null || isHoveringControls || isEditingCropRegion
+        isSpeedPopupOpen || isQualityPopupOpen || isShortcutsOverlayOpen || keyframePanelOpen ||
+        errorMessage != null || isHoveringControls || isEditingCropRegion
 
     /** 侧边精简电平条读数（亮度 / 音量），滚轮/键盘默认停靠右侧。 */
     fun computeActiveLevel(): PlayerGesture.Adjust? =
@@ -738,6 +741,7 @@ internal fun rememberPlayerControlsUiState(
 
     LaunchedEffect(currentFileId) {
         state.isEditingCropRegion = false
+        state.keyframePanelOpen = false
     }
 
     LaunchedEffect(state.settledSeekCount) {

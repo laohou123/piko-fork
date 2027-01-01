@@ -29,6 +29,13 @@ class ClipboardLinkDetectionTest {
         assertNull(detector.detect("复制的链接：$magnet"))
     }
 
+    @Test fun ed2kLinksAreSuggestedToo() {
+        val ed2k = "ed2k://|file|Some Movie.mkv|123456|0123456789ABCDEF0123456789ABCDEF|/"
+        val detector = ClipboardLinkDetection()
+        assertEquals(ed2k, detector.detect("下载：$ed2k"))
+        assertNull(detector.detect(ed2k), "same ed2k link must not be suggested twice")
+    }
+
     @Test fun sharePasscodeIsPreserved() {
         assertEquals("https://mypikpak.com/s/example?pwd=1234",
             ClipboardLinkDetection().detect("https://mypikpak.com/s/example 提取码：1234"))

@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -71,6 +73,8 @@ internal fun KeyframeStrip(
     maxHeight: Dp = 320.dp,
     /** 本机没有这张缩略图时点这条：播放器跳到该时间点并重新截一帧（为 null 时只做普通跳转）。 */
     onMissingImageTap: ((KeyframeMark) -> Unit)? = null,
+    /** 列表滚动状态由调用方持有，收起再展开面板时能停在原来的位置。 */
+    listState: LazyListState = rememberLazyListState(),
 ) {
     Surface(
         modifier = modifier.width(216.dp).heightIn(max = maxHeight),
@@ -118,7 +122,7 @@ internal fun KeyframeStrip(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 16.dp),
                 )
             } else {
-                LazyColumn(contentPadding = PaddingValues(vertical = 4.dp)) {
+                LazyColumn(state = listState, contentPadding = PaddingValues(vertical = 4.dp)) {
                     items(marks, key = { it.id }) { mark ->
                         KeyframeRow(
                             mark = mark,

@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
@@ -493,6 +494,8 @@ fun MobilePlayerControls(
     val onSubtitleStylePreview = subtitleOnlineUi.onSubtitleStylePreview
     val onSubtitleStyleChange = subtitleOnlineUi.onSubtitleStyleChange
     val keyframeMediaKey = keyframeUi.keyframeMediaKey
+    // 标记面板收起再展开时保留滚动位置；只在这部片子/这次播放内有效，换片自动重置
+    val keyframeListState = remember(keyframeMediaKey) { LazyListState() }
     val keyframeMarks = keyframeUi.keyframeMarks
     val keyframeImageRevision = keyframeUi.keyframeImageRevision
     val onAddKeyframe = keyframeUi.onAddKeyframe
@@ -1057,11 +1060,12 @@ fun MobilePlayerControls(
             )
 
             // 关键帧标记：与右侧锁定键对称的左中悬浮按钮，面板从按钮右侧横向展开
-            var keyframePanelOpen by remember(keyframeMediaKey) { mutableStateOf(false) }
+            // 展开状态放在 ui 里：展开期间保持控件可见，翻找标记时不会几秒后自动隐藏
+            val keyframePanelOpen = ui.keyframePanelOpen
             val keyframeEnabled = keyframeMediaKey != null && onAddKeyframe != null && errorMessage == null
             LaunchedEffect(ui.isLocked, keyframeEnabled) {
                 // 锁屏或换片时面板不该留在画面上
-                if (ui.isLocked || !keyframeEnabled) keyframePanelOpen = false
+                if (ui.isLocked || !keyframeEnabled) ui.keyframePanelOpen = false
             }
             if (keyframeEnabled) {
                 Row(
@@ -1081,13 +1085,13 @@ fun MobilePlayerControls(
                             count = keyframeMarks.size,
                             expanded = keyframePanelOpen,
                             onToggle = {
-                                keyframePanelOpen = !keyframePanelOpen
+                                ui.keyframePanelOpen = !ui.keyframePanelOpen
                                 ui.interacted()
                             },
                             onLongPress = {
                                 // 长按直接打点：不打断播放，也不占画面
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                keyframePanelOpen = false
+                                ui.keyframePanelOpen = false
                                 onAddKeyframe?.invoke()
                                 ui.interacted()
                             },
@@ -1107,15 +1111,16 @@ fun MobilePlayerControls(
                             frameAt = { millis -> scrubFrameCache?.frameAt(millis) },
                             frameRevision = if (keyframePanelOpen) (scrubFrameCache?.revision ?: 0) else 0,
                             imageRevision = keyframeImageRevision,
+                            listState = keyframeListState,
                             onSeek = { target ->
-                                keyframePanelOpen = false
+                                ui.keyframePanelOpen = false
                                 ui.interacted()
                                 onSeek(target)
                             },
                             onRemove = { markId -> onRemoveKeyframe?.invoke(markId) },
                             onMissingImageTap = onRestoreKeyframeImage?.let { restore ->
                                 { mark ->
-                                    keyframePanelOpen = false
+                                    ui.keyframePanelOpen = false
                                     ui.interacted()
                                     restore(mark)
                                 }

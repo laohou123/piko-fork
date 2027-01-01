@@ -13,6 +13,9 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 data class PastedLink(val uri: String, val infoHash: String?) {
     val isMagnet: Boolean get() = infoHash != null
 
+    /** ed2k 文件链接（thunder 包装的 ed2k 已在解析时解开，也归到这里）。 */
+    val isEd2k: Boolean get() = uri.startsWith("ed2k://", ignoreCase = true)
+
     /** 去重与列表行的键。 */
     val key: String get() = infoHash ?: uri
 }
